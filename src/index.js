@@ -1,128 +1,92 @@
-// Cron Worker: reads per-database D1 usage and per-script request counts for the current
-// billing period, then replaces the offending Workers with a 503 stub via the Cloudflare API.
-// No change is needed in the app Workers themselves.
-import { graphql, listScripts } from "./cloudflare-api.js";
-import { killScript, restoreScript, listKilled } from "./worker-kill-switch.js";
-
+import {graphql,listScripts} from "./cloudflare-api.js";
+import {killScript,restoreScript,listKilled} from "./worker-kill-switch.js";
+import {aggregate,config,evaluate,periodStart} from "./policy.js";
 const QUERY = `query($acc: string!, $start: Date!, $end: Date!, $startTs: Time!, $endTs: Time!) {
-  viewer { accounts(filter: {accountTag: $acc}) {
-    d1: d1AnalyticsAdaptiveGroups(limit: 10000, filter: {date_geq: $start, date_leq: $end}) {
-      dimensions { databaseId } sum { rowsRead rowsWritten }
-    }
-    workers: workersInvocationsAdaptive(limit: 10000, filter: {datetime_geq: $startTs, datetime_leq: $endTs}) {
-      dimensions { scriptName } sum { requests }
-    }
-  } }
+ viewer { accounts(filter:{accountTag:$acc}) {
+  d1:d1AnalyticsAdaptiveGroups(limit:10000,filter:{date_geq:$start,date_leq:$end}) {dimensions{databaseId} sum{rowsRead rowsWritten}}
+  workers:workersInvocationsAdaptive(limit:10000,filter:{datetime_geq:$startTs,datetime_leq:$endTs}) {dimensions{scriptName} sum{requests}}
+ } }
 }`;
-
-// Billing period start (UTC) from BILLING_DAY
-function periodStart(now, day) {
-  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), day));
-  if (d > now) d.setUTCMonth(d.getUTCMonth() - 1);
-  return d;
+const STATE="STRICT:STATE", LATCH="STRICT:LATCH";
+const log=(event,fields={})=>console.log(JSON.stringify({event,at:new Date().toISOString(),...fields}));
+const safeError=e=>String(e?.message || "error").slice(0,160);
+function inScope(env,name) {
+  if (name.startsWith("cf-spend-guard") || name===env.GUARD_NAME) return false;
+  return !env.GUARD_SCOPE || new RegExp(env.GUARD_SCOPE).test(name);
 }
-
-function groupSum(rows, dim, fields) {
-  const out = {};
-  for (const r of rows || []) {
-    const k = r.dimensions[dim];
-    out[k] ||= Object.fromEntries(fields.map((f) => [f, 0]));
-    for (const f of fields) out[k][f] += r.sum[f] || 0;
+async function sample(env, now) {
+  const start=periodStart(now,env.BILLING_DAY);
+  const period=start.toISOString();
+  const data=await graphql(env,QUERY,{acc:env.CF_ACCOUNT_ID,start:period.slice(0,10),end:now.toISOString().slice(0,10),startTs:period,endTs:now.toISOString()});
+  return {period,at:+now,totals:aggregate(data)};
+}
+async function alert(env,message) {
+  const jobs=[];
+  if(env.TG_BOT_TOKEN && env.TG_CHAT_ID) jobs.push(fetch("https://api.telegram.org/bot"+env.TG_BOT_TOKEN+"/sendMessage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({chat_id:env.TG_CHAT_ID,text:message})}));
+  if(env.ALERT_WEBHOOK) jobs.push(fetch(env.ALERT_WEBHOOK,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({content:message,text:message})}));
+  const result=await Promise.allSettled(jobs);
+  const ok=result.length>0 && result.every(r=>r.status==="fulfilled" && r.value.ok);
+  if(!ok) log("alert_unconfirmed",{configured:jobs.length});
+  return ok;
+}
+export async function check(env, now=new Date()) {
+  const cfg=config(env);
+  const prior=await env.GUARD_KV.get(STATE,"json") || {};
+  let current, result, failure;
+  try {
+    current=await sample(env,now);
+    result=evaluate(current.totals,prior.sample,+now,current.period,cfg);
+  } catch(e) { failure=safeError(e); result={reasons:["analytics-unavailable"],warnings:[]}; }
+  // Latch survives billing rollover. Only manual recovery can clear it.
+  const existingLatch=await env.GUARD_KV.get(LATCH,"json");
+  const latched=!!existingLatch || result.reasons.length>0;
+  if(latched && !existingLatch) await env.GUARD_KV.put(LATCH,JSON.stringify({at:+now,reasons:result.reasons}));
+  const state={at:+now,latched,sample:current || prior.sample,result,failure,mode:env.DRY_RUN==="true"?"dry-run":"armed",actions:[],lastAlert:prior.lastAlert || 0};
+  if(latched && env.DRY_RUN==="false") {
+    try {
+      for(const {name} of await listScripts(env)) {
+        if(!inScope(env,name)) continue;
+        try {state.actions.push(await killScript(env,name,result.reasons.join(",") || "latched"));}
+        catch(e) {state.actions.push({name,error:safeError(e)});}
+      }
+    } catch(e) {state.actions.push({error:safeError(e)});}
   }
-  return out;
-}
-
-async function getUsage(env) {
-  const now = new Date();
-  const start = periodStart(now, Number(env.BILLING_DAY || 1));
-  const a = await graphql(env, QUERY, {
-    acc: env.CF_ACCOUNT_ID,
-    start: start.toISOString().slice(0, 10), end: now.toISOString().slice(0, 10),
-    startTs: start.toISOString(), endTs: now.toISOString(),
-  });
-  return {
-    databases: groupSum(a.d1, "databaseId", ["rowsRead", "rowsWritten"]),
-    scripts: groupSum(a.workers, "scriptName", ["requests"]),
-  };
-}
-
-async function alert(env, text) {
-  const jobs = [];
-  if (env.ALERT_WEBHOOK) jobs.push(fetch(env.ALERT_WEBHOOK, { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text, text }) }));
-  if (env.TG_BOT_TOKEN && env.TG_CHAT_ID) jobs.push(fetch(
-    `https://api.telegram.org/bot${env.TG_BOT_TOKEN}/sendMessage`, { method: "POST",
-    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ chat_id: env.TG_CHAT_ID, text }) }));
-  await Promise.allSettled(jobs);
-}
-
-// Which scripts the guard may touch: never itself, and only names matching GUARD_SCOPE (regex) if set.
-function inScope(env, name) {
-  if (name.startsWith("cf-spend-guard")) return false;
-  return env.GUARD_SCOPE ? new RegExp(env.GUARD_SCOPE).test(name) : true;
-}
-
-async function check(env) {
-  const usage = await getUsage(env);
-  const maxRead = Number(env.MAX_D1_ROWS_READ);
-  const maxWrite = Number(env.MAX_D1_ROWS_WRITTEN);
-  const maxReq = Number(env.MAX_WORKER_REQUESTS);
-
-  // Reason per script: a database it binds is over limit, or its own request count is.
-  const overDb = Object.entries(usage.databases)
-    .filter(([, u]) => u.rowsRead >= maxRead || u.rowsWritten >= maxWrite);
-  const reasons = {};
-  if (overDb.length) {
-    for (const s of await listScripts(env)) {
-      const hit = overDb.find(([id]) => s.d1.includes(id));
-      if (hit) reasons[s.name] = { reason: `D1 ${hit[0]} read=${hit[1].rowsRead} written=${hit[1].rowsWritten}`, ...s };
-    }
+  const urgent=latched || result.warnings.length>0;
+  if(urgent && +now-state.lastAlert>=15*60000) {
+    if(await alert(env,JSON.stringify({mode:state.mode,latched,result,actions:state.actions}).slice(0,3500))) state.lastAlert=+now;
   }
-  for (const [name, u] of Object.entries(usage.scripts)) {
-    if (u.requests >= maxReq) reasons[name] ||= { reason: `requests=${u.requests}`, name };
-  }
-
-  const actions = [];
-  for (const [name, r] of Object.entries(reasons)) {
-    if (!inScope(env, name)) { actions.push({ name, skipped: "out of scope", reason: r.reason }); continue; }
-    if (r.ownsDurableObjects) { actions.push({ name, skipped: "defines Durable Objects, cannot stub", reason: r.reason }); continue; }
-    if (env.DRY_RUN === "true") { actions.push({ name, dryRun: true, reason: r.reason }); continue; }
-    actions.push(await killScript(env, name, r.reason).catch((e) => ({ name, error: String(e) })));
-  }
-
-  const notify = actions.filter((a) => a.killed || a.error || a.skipped === "defines Durable Objects, cannot stub");
-  if (notify.length && !(await env.GUARD_KV.get(`ALERTED:${notify.map((a) => a.name).join(",")}`))) {
-    await env.GUARD_KV.put(`ALERTED:${notify.map((a) => a.name).join(",")}`, "1", { expirationTtl: 86400 });
-    await alert(env, `🛑 [${env.CF_ACCOUNT_ID}] spend guard\n${notify.map((a) => JSON.stringify(a)).join("\n")}`);
-  }
-  return { usage, limits: { maxRead, maxWrite, maxReq }, actions, killed: await listKilled(env) };
+  await env.GUARD_KV.put(STATE,JSON.stringify(state));
+  log("check",{mode:state.mode,latched,totals:current?.totals,result,failure,actions:state.actions});
+  return state;
 }
-
 export default {
-  async scheduled(_e, env, ctx) {
-    ctx.waitUntil(check(env).then(
-      (r) => console.log(JSON.stringify({ actions: r.actions, killed: r.killed })),
-      (e) => console.error("check failed:", String(e)),
-    ));
+  scheduled(_event,env,ctx) {
+    if(env.MAINTENANCE_MODE==="true") return;
+    ctx.waitUntil(check(env).catch(async e=>{log("check_failed",{error:safeError(e)});await alert(env,"Strict guard check failed; inspect immediately");throw e;}));
   },
-  // Every request needs header x-guard-key = CF_API_TOKEN.
-  // GET /            run a check and return usage + actions
-  // POST /kill?script=NAME     manual kill (for testing)
-  // POST /restore?script=NAME  restore one script; without script: restore all killed scripts
-  async fetch(req, env) {
-    if (!env.CF_API_TOKEN || req.headers.get("x-guard-key") !== env.CF_API_TOKEN) {
-      return new Response("forbidden", { status: 403 });
+  async fetch(req,env) {
+    // Separate control credential; never transmit the Cloudflare API token to this endpoint.
+    if(!env.GUARD_ADMIN_KEY || req.headers.get("x-guard-key")!==env.GUARD_ADMIN_KEY) return new Response("forbidden",{status:403});
+    const url=new URL(req.url);
+    if(req.method==="GET" && url.pathname==="/status") {
+      const state=await env.GUARD_KV.get(STATE,"json");
+      return Response.json({state,restorePoints:await listKilled(env)},{headers:{"Cache-Control":"no-store"}});
     }
-    const url = new URL(req.url);
-    const script = url.searchParams.get("script");
-    if (req.method === "POST" && url.pathname === "/kill" && script) {
-      if (!inScope(env, script)) return new Response("out of scope", { status: 400 });
-      return Response.json(await killScript(env, script, "manual"));
+    // Manual recovery is intentionally unavailable until the operator disables cron.
+    if(req.method==="POST" && url.pathname==="/restore" && env.MAINTENANCE_MODE==="true" && env.DRY_RUN==="false") {
+      const name=url.searchParams.get("script");
+      if(!name || !inScope(env,name)) return new Response("invalid script",{status:400});
+      const now=new Date(), current=await sample(env,now);
+      const result=evaluate(current.totals,null,+now,current.period,config(env));
+      if(result.reasons.length || result.warnings.length) return Response.json({error:"usage not safe",result},{status:409});
+      const restored=await restoreScript(env,name);
+      if(!(await listKilled(env)).length) {
+        await env.GUARD_KV.delete(LATCH);
+        await env.GUARD_KV.put(STATE,JSON.stringify({at:+now,latched:false,sample:current,result,mode:"maintenance",actions:[]}));
+      }
+      log("manual_restore",{name,restored});
+      return Response.json(restored);
     }
-    if (req.method === "POST" && url.pathname === "/restore") {
-      const names = script ? [script] : await listKilled(env);
-      return Response.json(await Promise.all(names.map((n) => restoreScript(env, n))));
-    }
-    return Response.json(await check(env));
-  },
+    return new Response("not found",{status:404});
+  }
 };

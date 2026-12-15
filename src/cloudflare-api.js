@@ -1,51 +1,46 @@
-// Thin wrapper over the Cloudflare REST + GraphQL APIs used by the guard.
 const API = "https://api.cloudflare.com/client/v4";
-
 export async function cf(env, path, init = {}) {
-  const res = await fetch(`${API}/accounts/${env.CF_ACCOUNT_ID}${path}`, {
-    ...init,
-    headers: { Authorization: `Bearer ${env.CF_API_TOKEN}`, ...(init.headers || {}) },
-  });
-  const json = await res.json().catch(() => ({}));
-  if (!res.ok || json.success === false) {
-    throw new Error(`${init.method || "GET"} ${path} -> ${res.status} ${JSON.stringify(json.errors || json)}`);
-  }
-  return json.result;
-}
-
-export async function graphql(env, query, variables) {
-  const res = await fetch(`${API}/graphql`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${env.CF_API_TOKEN}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ query, variables }),
+  const res = await fetch(API + "/accounts/" + env.CF_ACCOUNT_ID + path, {
+    ...init, headers: {Authorization: "Bearer " + env.CF_API_TOKEN, ...init.headers},
   });
   const json = await res.json();
-  if (json.errors?.length) throw new Error(JSON.stringify(json.errors));
-  return json.data.viewer.accounts[0] || {};
+  if (!res.ok || json.success !== true || json.result == null) throw Error((init.method || "GET") + " Cloudflare HTTP " + res.status);
+  return json.result;
 }
-
-// Map every Worker script to its D1 database ids and whether it can be stubbed.
-// Bindings are read from the version that is live now: /settings reflects the latest
-// uploaded version, which after a kill/restore is the stub and has no bindings.
-// Scripts that define Durable Object classes cannot be replaced by a stub (migrations would break).
-export async function liveBindings(env, name) {
-  const dep = await cf(env, `/workers/scripts/${name}/deployments`);
-  const ids = (dep.deployments?.[0]?.versions || []).map((v) => v.version_id);
-  const versions = await Promise.all(ids.map((id) => cf(env, `/workers/scripts/${name}/versions/${id}`)));
-  return versions.flatMap((v) => v.resources?.bindings || []);
+export async function graphql(env, query, variables) {
+  const res = await fetch(API + "/graphql", {method:"POST", headers:{
+    Authorization:"Bearer " + env.CF_API_TOKEN, "Content-Type":"application/json"
+  },body:JSON.stringify({query,variables})});
+  const json = await res.json();
+  if (!res.ok || json.errors?.length || json.data?.viewer?.accounts?.length !== 1) throw Error("analytics unavailable");
+  return json.data.viewer.accounts[0];
 }
-
 export async function listScripts(env) {
   const scripts = await cf(env, "/workers/scripts");
-  return Promise.all(scripts.map(async (s) => {
-    const bindings = await liveBindings(env, s.id).catch((e) => {
-      console.error("bindings failed", s.id, String(e).slice(0, 300));
-      return [];
-    });
-    return {
-      name: s.id,
-      d1: bindings.filter((b) => b.type === "d1").map((b) => b.id || b.database_id),
-      ownsDurableObjects: bindings.some((b) => b.type === "durable_object_namespace" && (!b.script_name || b.script_name === s.id)),
-    };
-  }));
+  if (!Array.isArray(scripts)) throw Error("invalid script inventory");
+  return scripts.map(s => {
+    if (typeof s.id !== "string" || !s.id) throw Error("invalid script name");
+    return {name:s.id};
+  });
+}
+export function scriptPath(name) {
+  return "/workers/scripts/" + encodeURIComponent(name);
+}
+export async function liveVersions(env,name) {
+  const result = await cf(env,scriptPath(name)+"/deployments");
+  const versions = result.deployments?.[0]?.versions;
+  if (!Array.isArray(versions) || !versions.length ||
+      versions.some(v => !v.version_id || !Number.isFinite(v.percentage)) ||
+      Math.abs(versions.reduce((n,v)=>n+v.percentage,0)-100)>0.001) throw Error("invalid live deployment");
+  return versions.map(({version_id,percentage})=>({version_id,percentage}));
+}
+export async function inspect(env,name,versions) {
+  for (const v of versions) {
+    const data = await cf(env,scriptPath(name)+"/versions/"+encodeURIComponent(v.version_id));
+    const resources = data.resources;
+    if (!Array.isArray(resources?.bindings)) throw Error("unknown bindings");
+    if (resources.bindings.some(b=>b.type==="durable_object_namespace" && (!b.script_name || b.script_name===name)) ||
+        (data.metadata?.has_durable_objects === true) ||
+        (resources.script?.handlers || []).includes("queue")) throw Error("unsupported DO or queue worker");
+  }
 }
