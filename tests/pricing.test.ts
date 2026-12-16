@@ -21,7 +21,7 @@ describe("accruedStorageGBMonth", () => {
     expect(day1Only.accruedGBMo).toBeCloseTo(2.0, 6);
     expect(day1Only.projectedEomGBMo).toBeCloseTo(60.0, 6);
 
-    // Once cleaned up on Day 2 (1 GB), latest day peak drops to 1 GB while accrued is (60 + 1)/30
+    // Once cleaned up on Day 2 (1 GB), latest day peak drops, clamped >= accruedGBMo
     const afterCleanup = accruedStorageGBMonth(
       [
         { date: "2026-12-01", bytes: 60e9 },
@@ -30,7 +30,18 @@ describe("accruedStorageGBMonth", () => {
       30,
     );
     expect(afterCleanup.accruedGBMo).toBeCloseTo(61 / 30, 6);
-    expect(afterCleanup.projectedEomGBMo).toBeCloseTo(1.0, 6);
+    expect(afterCleanup.projectedEomGBMo).toBeCloseTo(61 / 30, 6);
+
+    // I4: Day 2 bytes === 0 must advance latestDate so projected EOM is NOT stuck at 60 GB!
+    const emptiedDay2 = accruedStorageGBMonth(
+      [
+        { date: "2026-12-01", bytes: 60e9 },
+        { date: "2026-12-02", bytes: 0 },
+      ],
+      30,
+    );
+    expect(emptiedDay2.accruedGBMo).toBeCloseTo(2.0, 6);
+    expect(emptiedDay2.projectedEomGBMo).toBeCloseTo(2.0, 6);
   });
 
   it("takes max bytes per date when multiple samples exist on the same date", () => {
@@ -215,5 +226,26 @@ describe("calculatePricing — Dec 2026 Cloudflare Workers Paid rates", () => {
     expect(priced.services.workers.overageUsd).toBeCloseTo(0.6, 6);
     expect(priced.services.d1.overageUsd).toBeCloseTo(1.0, 6);
     expect(priced.services.workers.topResources[0]?.name).toBe("constructor");
+  });
+
+  it("I6 & I9: attributes DO storage/legacy overage in topResources and marks Workers card active when Pages alone triggers pooled overage", () => {
+    const raw = makeRaw((r) => {
+      // Zero Workers requests, 12M Pages requests -> $0.60 pooled Workers request overage
+      r.pages.set("docs-site", { requests: 12_000_000, cpuTimeP50Ms: 4.2 });
+      // Legacy DO KV storage overage (2 GB-mo across 30 days -> +1 GB-mo * $0.20 = $0.20)
+      r.doLegacyDailyStorage.set(
+        "legacy-do-ns",
+        Array.from({ length: 30 }, (_, i) => ({
+          date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+          bytes: 2e9,
+        })),
+      );
+    });
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    expect(priced.services.workers.overageUsd).toBeCloseTo(0.6, 6);
+    expect(priced.services.workers.status).toBe("active");
+    expect(priced.services.durable_objects.overageUsd).toBeCloseTo(0.2, 6);
+    expect(priced.services.durable_objects.topResources[0]?.overageUsd).toBeCloseTo(0.2, 6);
   });
 });

@@ -11,7 +11,9 @@ import {
 } from "./pricing";
 import {
   appendAuditEvents,
+  getAuditLog,
   getCycleOverride,
+  getLastSnapshot,
   getPrevMetrics,
   saveDailyPoint,
   saveLastSnapshot,
@@ -31,6 +33,7 @@ import type {
   PagesInventoryRow,
   PrevMetricsSnapshot,
   ScriptInfo,
+  ServiceCostSummary,
   ServiceId,
   UsageSnapshot,
   WorkerGuardStatus,
@@ -61,6 +64,11 @@ function posDelta(current: number, previous: number | undefined, hasPrev: boolea
 function lookupRecord<T>(rec: Record<string, T> | undefined, key: string): T | undefined {
   if (!rec || !Object.prototype.hasOwnProperty.call(rec, key)) return undefined;
   return rec[key];
+}
+
+function metricHasOverage(svc: ServiceCostSummary, metricKey: string): boolean {
+  const m = svc.metrics.find((item) => item.key === metricKey);
+  return Boolean(m && m.overageUsd > 0);
 }
 
 export interface SoftKillCandidate {
@@ -181,160 +189,228 @@ export function selectSoftKillTargets(params: {
     }
   };
 
+  // Gate every service/metric's active-delta score on actually having overageUsd > 0
+  // so harmless active traffic on $0-overage services is NEVER collaterally killed!
+
   // 1. Workers (direct scriptName active delta)
-  for (const [name, u] of raw.workers.entries()) {
-    const prev = lookupRecord(prevMetrics?.workers, name);
-    const dReq = posDelta(u.requests, prev?.requests, hasPrev);
-    const dCpuMs = posDelta(u.cpuTimeUs / 1_000, prev?.cpuMs, hasPrev);
-    const score = dReq * PRICING_RATES.workersReqPerUnit + dCpuMs * PRICING_RATES.workersCpuMsPerUnit;
-    if (score > 0) {
-      const s = scriptByName.get(name);
-      if (s) {
-        addScore(s, score, `Workers active delta (+${Math.round(dReq)} req, +${Math.round(dCpuMs)} ms CPU)`);
+  const wReqOver = metricHasOverage(pricing.services.workers, "requests");
+  const wCpuOver = metricHasOverage(pricing.services.workers, "cpu_ms");
+  if (wReqOver || wCpuOver) {
+    for (const [name, u] of raw.workers.entries()) {
+      const prev = lookupRecord(prevMetrics?.workers, name);
+      const dReq = wReqOver ? posDelta(u.requests, prev?.requests, hasPrev) : 0;
+      const dCpuMs = wCpuOver ? posDelta(u.cpuTimeUs / 1_000, prev?.cpuMs, hasPrev) : 0;
+      const score =
+        dReq * PRICING_RATES.workersReqPerUnit + dCpuMs * PRICING_RATES.workersCpuMsPerUnit;
+      if (score > 0) {
+        const s = scriptByName.get(name);
+        if (s) {
+          addScore(
+            s,
+            score,
+            `Workers active delta (+${Math.round(dReq)} req, +${Math.round(dCpuMs)} ms CPU)`,
+          );
+        }
       }
     }
   }
 
   // 2. D1 (active rowsRead / rowsWritten delta -> bound Workers)
-  for (const [dbId, ops] of raw.d1Ops.entries()) {
-    const prev = lookupRecord(prevMetrics?.d1, dbId);
-    const dRead = posDelta(ops.rowsRead, prev?.rowsRead, hasPrev);
-    const dWrite = posDelta(ops.rowsWritten, prev?.rowsWritten, hasPrev);
-    const score = dRead * PRICING_RATES.d1ReadPerUnit + dWrite * PRICING_RATES.d1WritePerUnit;
-    if (score > 0) {
-      const dbName = raw.d1Names.get(dbId) ?? dbId;
-      distributeScore(
-        workersByD1.get(dbId) ?? [],
-        score,
-        `D1 ${dbName} active delta (+${Math.round(dRead)} read, +${Math.round(dWrite)} write)`,
-      );
+  const d1ReadOver = metricHasOverage(pricing.services.d1, "rows_read");
+  const d1WriteOver = metricHasOverage(pricing.services.d1, "rows_written");
+  if (d1ReadOver || d1WriteOver) {
+    for (const [dbId, ops] of raw.d1Ops.entries()) {
+      const prev = lookupRecord(prevMetrics?.d1, dbId);
+      const dRead = d1ReadOver ? posDelta(ops.rowsRead, prev?.rowsRead, hasPrev) : 0;
+      const dWrite = d1WriteOver ? posDelta(ops.rowsWritten, prev?.rowsWritten, hasPrev) : 0;
+      const score = dRead * PRICING_RATES.d1ReadPerUnit + dWrite * PRICING_RATES.d1WritePerUnit;
+      if (score > 0) {
+        const dbName = raw.d1Names.get(dbId) ?? dbId;
+        distributeScore(
+          workersByD1.get(dbId) ?? [],
+          score,
+          `D1 ${dbName} active delta (+${Math.round(dRead)} read, +${Math.round(dWrite)} write)`,
+        );
+      }
     }
   }
 
   // 3. KV (normalized namespaceId active delta -> bound Workers)
-  for (const [rawId, ops] of raw.kvOps.entries()) {
-    const id = normalizeId(rawId);
-    const prev = lookupRecord(prevMetrics?.kv, id);
-    const dR = posDelta(ops.reads, prev?.reads, hasPrev);
-    const dW = posDelta(ops.writes, prev?.writes, hasPrev);
-    const dD = posDelta(ops.deletes, prev?.deletes, hasPrev);
-    const dL = posDelta(ops.lists, prev?.lists, hasPrev);
-    const score =
-      dR * PRICING_RATES.kvReadPerUnit +
-      dW * PRICING_RATES.kvWritePerUnit +
-      dD * PRICING_RATES.kvDeletePerUnit +
-      dL * PRICING_RATES.kvListPerUnit;
-    if (score > 0) {
-      const kvName = raw.kvNames.get(id) ?? id;
-      distributeScore(workersByKv.get(id) ?? [], score, `KV ${kvName} active delta`);
+  const kvROver = metricHasOverage(pricing.services.kv, "reads");
+  const kvWOver = metricHasOverage(pricing.services.kv, "writes");
+  const kvDOver = metricHasOverage(pricing.services.kv, "deletes");
+  const kvLOver = metricHasOverage(pricing.services.kv, "lists");
+  if (kvROver || kvWOver || kvDOver || kvLOver) {
+    for (const [rawId, ops] of raw.kvOps.entries()) {
+      const id = normalizeId(rawId);
+      const prev = lookupRecord(prevMetrics?.kv, id);
+      const dR = kvROver ? posDelta(ops.reads, prev?.reads, hasPrev) : 0;
+      const dW = kvWOver ? posDelta(ops.writes, prev?.writes, hasPrev) : 0;
+      const dD = kvDOver ? posDelta(ops.deletes, prev?.deletes, hasPrev) : 0;
+      const dL = kvLOver ? posDelta(ops.lists, prev?.lists, hasPrev) : 0;
+      const score =
+        dR * PRICING_RATES.kvReadPerUnit +
+        dW * PRICING_RATES.kvWritePerUnit +
+        dD * PRICING_RATES.kvDeletePerUnit +
+        dL * PRICING_RATES.kvListPerUnit;
+      if (score > 0) {
+        const kvName = raw.kvNames.get(id) ?? id;
+        distributeScore(workersByKv.get(id) ?? [], score, `KV ${kvName} active delta`);
+      }
     }
   }
 
   // 4. R2 (active Class A / Class B delta -> bound Workers)
-  for (const [bucket, ops] of raw.r2Ops.entries()) {
-    const prev = lookupRecord(prevMetrics?.r2, bucket);
-    const dA = posDelta(ops.classA, prev?.classA, hasPrev);
-    const dB = posDelta(ops.classB, prev?.classB, hasPrev);
-    const dIaA = posDelta(ops.iaClassA, prev?.iaClassA, hasPrev);
-    const dIaB = posDelta(ops.iaClassB, prev?.iaClassB, hasPrev);
-    const score =
-      dA * PRICING_RATES.r2StdClassAPerUnit +
-      dB * PRICING_RATES.r2StdClassBPerUnit +
-      dIaA * PRICING_RATES.r2IaClassAPerUnit +
-      dIaB * PRICING_RATES.r2IaClassBPerUnit;
-    if (score > 0) {
-      distributeScore(workersByR2.get(bucket) ?? [], score, `R2 bucket ${bucket} active ops`);
+  const r2AOver = metricHasOverage(pricing.services.r2, "standard_class_a");
+  const r2BOver = metricHasOverage(pricing.services.r2, "standard_class_b");
+  const r2IaAOver = metricHasOverage(pricing.services.r2, "ia_class_a");
+  const r2IaBOver = metricHasOverage(pricing.services.r2, "ia_class_b");
+  if (r2AOver || r2BOver || r2IaAOver || r2IaBOver) {
+    for (const [bucket, ops] of raw.r2Ops.entries()) {
+      const prev = lookupRecord(prevMetrics?.r2, bucket);
+      const dA = r2AOver ? posDelta(ops.classA, prev?.classA, hasPrev) : 0;
+      const dB = r2BOver ? posDelta(ops.classB, prev?.classB, hasPrev) : 0;
+      const dIaA = r2IaAOver ? posDelta(ops.iaClassA, prev?.iaClassA, hasPrev) : 0;
+      const dIaB = r2IaBOver ? posDelta(ops.iaClassB, prev?.iaClassB, hasPrev) : 0;
+      const score =
+        dA * PRICING_RATES.r2StdClassAPerUnit +
+        dB * PRICING_RATES.r2StdClassBPerUnit +
+        dIaA * PRICING_RATES.r2IaClassAPerUnit +
+        dIaB * PRICING_RATES.r2IaClassBPerUnit;
+      if (score > 0) {
+        distributeScore(workersByR2.get(bucket) ?? [], score, `R2 bucket ${bucket} active ops`);
+      }
     }
   }
 
   // 5. Vectorize (active queried dimensions -> bound Workers)
-  for (const [idx, v] of raw.vectorize.entries()) {
-    const prev = lookupRecord(prevMetrics?.vectorize, idx);
-    const dQ = posDelta(v.queriedDims, prev?.queriedDims, hasPrev);
-    const score = dQ * PRICING_RATES.vectorizeQueriedPerUnit;
-    if (score > 0) {
-      distributeScore(workersByVectorize.get(idx) ?? [], score, `Vectorize ${idx} active queries`);
+  if (metricHasOverage(pricing.services.vectorize, "queried_dims")) {
+    for (const [idx, v] of raw.vectorize.entries()) {
+      const prev = lookupRecord(prevMetrics?.vectorize, idx);
+      const dQ = posDelta(v.queriedDims, prev?.queriedDims, hasPrev);
+      const score = dQ * PRICING_RATES.vectorizeQueriedPerUnit;
+      if (score > 0) {
+        distributeScore(workersByVectorize.get(idx) ?? [], score, `Vectorize ${idx} active queries`);
+      }
     }
   }
 
   // 6. Durable Objects: owner is unstubbable (prominent warning), BUT target external callers!
-  for (const [ownerName, ops] of raw.doOps.entries()) {
-    const prev = lookupRecord(prevMetrics?.durableObjects, ownerName);
-    const dReq = posDelta(ops.requests, prev?.requests, hasPrev);
-    const gbS = (ops.activeTimeUs / 1_000_000) * 0.125;
-    const dGBs = posDelta(gbS, prev?.gbSeconds, hasPrev);
-    const dRead = posDelta(ops.sqliteRowsRead, prev?.rowsRead, hasPrev);
-    const dWrite = posDelta(ops.sqliteRowsWritten, prev?.rowsWritten, hasPrev);
-    const score =
-      dReq * PRICING_RATES.doReqPerUnit +
-      dGBs * PRICING_RATES.doDurationPerGBs +
-      dRead * PRICING_RATES.doSqliteReadPerUnit +
-      dWrite * PRICING_RATES.doSqliteWritePerUnit;
-    if (score > 0) {
-      addUnstubbable(
-        ownerName,
-        `Durable Objects active delta (+${Math.round(dReq)} req, +${dGBs.toFixed(1)} GB-s)`,
-        "DO owner Worker cannot be stubbed; configure Native DO Spend Policy ($0.95) and stub external callers.",
-      );
-      distributeScore(
-        externalCallersByDoOwner.get(ownerName) ?? [],
-        score,
-        `External caller of DO owner ${ownerName} (cut traffic before $0.95 Native DO Policy)`,
-      );
+  const doReqOver = metricHasOverage(pricing.services.durable_objects, "requests");
+  const doDurOver = metricHasOverage(pricing.services.durable_objects, "duration_gb_s");
+  const doReadOver = metricHasOverage(pricing.services.durable_objects, "sqlite_rows_read");
+  const doWriteOver = metricHasOverage(pricing.services.durable_objects, "sqlite_rows_written");
+  const doLegacyOver =
+    metricHasOverage(pricing.services.durable_objects, "legacy_reads") ||
+    metricHasOverage(pricing.services.durable_objects, "legacy_writes") ||
+    metricHasOverage(pricing.services.durable_objects, "legacy_deletes");
+  if (doReqOver || doDurOver || doReadOver || doWriteOver || doLegacyOver) {
+    for (const [ownerName, ops] of raw.doOps.entries()) {
+      const prev = lookupRecord(prevMetrics?.durableObjects, ownerName);
+      const dReq = doReqOver || doLegacyOver ? posDelta(ops.requests, prev?.requests, hasPrev) : 0;
+      const gbS = (ops.activeTimeUs / 1_000_000) * 0.125;
+      const dGBs = doDurOver ? posDelta(gbS, prev?.gbSeconds, hasPrev) : 0;
+      const dRead = doReadOver ? posDelta(ops.sqliteRowsRead, prev?.rowsRead, hasPrev) : 0;
+      const dWrite = doWriteOver ? posDelta(ops.sqliteRowsWritten, prev?.rowsWritten, hasPrev) : 0;
+      const score =
+        dReq * PRICING_RATES.doReqPerUnit +
+        dGBs * PRICING_RATES.doDurationPerGBs +
+        dRead * PRICING_RATES.doSqliteReadPerUnit +
+        dWrite * PRICING_RATES.doSqliteWritePerUnit;
+      if (score > 0) {
+        addUnstubbable(
+          ownerName,
+          `Durable Objects active delta (+${Math.round(dReq)} req, +${dGBs.toFixed(1)} GB-s)`,
+          "DO owner Worker cannot be stubbed; configure Native DO Spend Policy ($0.95) and stub external callers.",
+        );
+        distributeScore(
+          externalCallersByDoOwner.get(ownerName) ?? [],
+          score,
+          `External caller of DO owner ${ownerName} (cut traffic before $0.95 Native DO Policy)`,
+        );
+      }
     }
   }
 
   // 7. Observability: map service generating log byte delta to corresponding Worker
-  for (const [svcName, bytes] of raw.observabilityByService.entries()) {
-    const prev = lookupRecord(prevMetrics?.observability, svcName);
-    const dBytes = posDelta(bytes, prev?.bytes, hasPrev);
-    const dGB = dBytes / 1_000_000_000;
-    const score =
-      dGB * (PRICING_RATES.obsIngestPerGB + PRICING_RATES.obsRetentionFactor * PRICING_RATES.obsStoragePerGBMo);
-    if (score > 0) {
-      const s = scriptByName.get(svcName);
-      if (s) {
-        addScore(s, score, `Observability logs active delta (+${dGB.toFixed(3)} GB)`);
+  if (pricing.services.observability.overageUsd > 0) {
+    for (const [svcName, bytes] of raw.observabilityByService.entries()) {
+      const prev = lookupRecord(prevMetrics?.observability, svcName);
+      const dBytes = posDelta(bytes, prev?.bytes, hasPrev);
+      const dGB = dBytes / 1_000_000_000;
+      const score =
+        dGB *
+        (PRICING_RATES.obsIngestPerGB +
+          PRICING_RATES.obsRetentionFactor * PRICING_RATES.obsStoragePerGBMo);
+      if (score > 0) {
+        const s = scriptByName.get(svcName);
+        if (s) {
+          addScore(s, score, `Observability logs active delta (+${dGB.toFixed(3)} GB)`);
+        }
       }
     }
   }
 
   // 8. Workers AI: map active neuron delta to Workers holding `ai` binding + report top modelId
-  let totalAiNeurons = 0;
-  const aiByModel = new Map<string, number>();
-  for (const row of raw.aiDailyByModel) {
-    totalAiNeurons += row.neurons;
-    aiByModel.set(row.modelId, (aiByModel.get(row.modelId) ?? 0) + row.neurons);
-  }
-  const dAiNeurons = posDelta(totalAiNeurons, prevMetrics?.ai?.totalNeurons, hasPrev);
-  if (dAiNeurons > 0) {
-    const topModel =
-      [...aiByModel.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown-model";
-    const score = dAiNeurons * PRICING_RATES.aiPerNeuron;
-    distributeScore(
-      aiWorkers,
-      score,
-      `Workers AI active delta (+${Math.round(dAiNeurons)} neurons, top model: ${topModel})`,
-    );
+  if (pricing.services.workers_ai.overageUsd > 0) {
+    let totalAiNeurons = 0;
+    const aiByModel = new Map<string, number>();
+    for (const row of raw.aiDailyByModel) {
+      totalAiNeurons += row.neurons;
+      aiByModel.set(row.modelId, (aiByModel.get(row.modelId) ?? 0) + row.neurons);
+    }
+    const dAiNeurons = posDelta(totalAiNeurons, prevMetrics?.ai?.totalNeurons, hasPrev);
+    if (dAiNeurons > 0) {
+      const topModel =
+        [...aiByModel.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown-model";
+      const score = dAiNeurons * PRICING_RATES.aiPerNeuron;
+      distributeScore(
+        aiWorkers,
+        score,
+        `Workers AI active delta (+${Math.round(dAiNeurons)} neurons, top model: ${topModel})`,
+      );
+    }
   }
 
-  // 9. Queues: join queueId -> queue_name; prioritize PRODUCERS in Stage 2, consumers only if no producers!
-  for (const [queueId, q] of raw.queuesOps.entries()) {
-    const prev = lookupRecord(prevMetrics?.queues, queueId);
-    const dOps = posDelta(q.ops, prev?.ops, hasPrev);
-    const score = dOps * PRICING_RATES.queuesPerUnit;
-    if (score > 0) {
-      const qName = queuesById.get(queueId)?.queue_name ?? q.name;
-      const producers = (queueProducersByName.get(qName) ?? []).filter(isEligibleToStub);
-      if (producers.length > 0) {
-        distributeScore(producers, score, `Queue ${qName} producer active delta (+${Math.round(dOps)} ops)`);
-      } else {
-        // Only fall back to consumers in Stage 2 when no stubbable producer exists
-        distributeScore(
-          queueConsumersByName.get(qName) ?? [],
-          score,
-          `Queue ${qName} consumer fallback (no stubbable producer found)`,
+  // 9. Queues: join queueId -> queue_name; prioritize PRODUCERS in Stage 2!
+  // If producers are already killed on a prior cron run, spare consumers so backlog drains safely.
+  if (pricing.services.queues.overageUsd > 0) {
+    for (const [queueId, q] of raw.queuesOps.entries()) {
+      const prev = lookupRecord(prevMetrics?.queues, queueId);
+      const dOps = posDelta(q.ops, prev?.ops, hasPrev);
+      const score = dOps * PRICING_RATES.queuesPerUnit;
+      if (score > 0) {
+        const qName = queuesById.get(queueId)?.queue_name ?? q.name;
+        const allProducers = queueProducersByName.get(qName) ?? [];
+        const eligibleProducers = allProducers.filter(isEligibleToStub);
+        const alreadyKilledProducer = allProducers.some(
+          (p) => killedMap.get(p.name)?.status === "killed",
         );
+
+        for (const p of allProducers) {
+          if (p.unstubbableReason !== null && p.name !== config.selfScriptName) {
+            addUnstubbable(
+              p.name,
+              `Queue ${qName} producer active delta (+${Math.round(dOps)} ops)`,
+              p.unstubbableReason,
+            );
+          }
+        }
+
+        if (eligibleProducers.length > 0) {
+          distributeScore(
+            eligibleProducers,
+            score,
+            `Queue ${qName} producer active delta (+${Math.round(dOps)} ops)`,
+          );
+        } else if (!alreadyKilledProducer) {
+          // Only fall back to consumers in Stage 2 when NO producer is stubbable or already killed
+          distributeScore(
+            queueConsumersByName.get(qName) ?? [],
+            score,
+            `Queue ${qName} consumer fallback (no stubbable producer found)`,
+          );
+        }
       }
     }
   }
@@ -473,6 +549,7 @@ function classifyWorkerStatus(
   config: GuardConfig,
   exemptScripts: Set<string>,
   killedRecord: KilledRecord | null,
+  driftedScripts: Set<string>,
 ): WorkerGuardStatus {
   if (script.name === config.selfScriptName) return "Guard-Self";
   if (script.ownsDurableObjects) return "Protected-DO";
@@ -480,8 +557,7 @@ function classifyWorkerStatus(
   if (!script.hasModules) return "Protected-Legacy";
   if (killedRecord) {
     if (killedRecord.status === "failed") return "Kill-Failed";
-    if (killedRecord.redeployedVersion && killedRecord.redeployedVersion.length > 0 && killedRecord.status === "killed") {
-      // If redeployed under limit, show CI-Redeployed badge
+    if (driftedScripts.has(script.name) || killedRecord.ciRedeployedLive === true) {
       return "CI-Redeployed";
     }
     return "Stubbed";
@@ -543,12 +619,7 @@ function buildInventories(params: {
     const usage = raw.workers.get(s.name) ?? { requests: 0, cpuTimeUs: 0 };
     const obsBytes = raw.observabilityByService.get(s.name) ?? 0;
     const killedRec = killedMap.get(s.name) ?? null;
-    let status = classifyWorkerStatus(s, config, exemptScripts, killedRec);
-    if (driftedScripts.has(s.name)) {
-      status = "CI-Redeployed";
-    } else if (killedRec && killedRec.status === "killed" && !driftedScripts.has(s.name)) {
-      status = "Stubbed";
-    }
+    const status = classifyWorkerStatus(s, config, exemptScripts, killedRec, driftedScripts);
     return {
       name: s.name,
       requests: usage.requests,
@@ -603,9 +674,13 @@ function buildInventories(params: {
     };
   });
 
+  // Key DO rows by normalized namespaceId so multi-namespace owner scripts show every class cleanly
   const doRowsMap = new Map<string, DoInventoryRow>();
+  const ownersWithNamespaceRow = new Set<string>();
   for (const ns of doNamespaces) {
+    const normNsId = normalizeId(ns.id);
     const owner = ns.script ?? ns.id;
+    ownersWithNamespaceRow.add(owner);
     const ops = raw.doOps.get(owner) ?? {
       requests: 0,
       activeTimeUs: 0,
@@ -617,10 +692,13 @@ function buildInventories(params: {
     };
     const st =
       (ns.use_sqlite === false
-        ? pricing.storageBreakdown.doLegacy.get(owner)
-        : pricing.storageBreakdown.doSqlite.get(owner)) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
-    doRowsMap.set(owner, {
-      id: ns.id,
+        ? pricing.storageBreakdown.doLegacy.get(normNsId)
+        : pricing.storageBreakdown.doSqlite.get(normNsId)) ?? {
+        accruedGBMo: 0,
+        projectedEomGBMo: 0,
+      };
+    doRowsMap.set(normNsId, {
+      id: normNsId,
       name: ns.name ?? ns.class ?? owner,
       ownerScript: owner,
       className: ns.class ?? "",
@@ -635,8 +713,11 @@ function buildInventories(params: {
     });
   }
   for (const [owner, ops] of raw.doOps.entries()) {
-    if (doRowsMap.has(owner)) continue;
-    const st = pricing.storageBreakdown.doSqlite.get(owner) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
+    if (ownersWithNamespaceRow.has(owner)) continue;
+    const st = pricing.storageBreakdown.doSqlite.get(owner) ?? {
+      accruedGBMo: 0,
+      projectedEomGBMo: 0,
+    };
     doRowsMap.set(owner, {
       id: owner,
       name: owner,
@@ -699,6 +780,20 @@ function buildInventories(params: {
   return { workers, d1, kv, durableObjects, pages, otherServices };
 }
 
+function dedupeAuditEvents(existing: AuditEvent[], candidateEvents: AuditEvent[]): AuditEvent[] {
+  const recent = existing.slice(0, 30);
+  const repeatableTypes = new Set(["stage_warn", "unstubbable_warning"]);
+  return candidateEvents.filter((evt) => {
+    if (!repeatableTypes.has(evt.type)) return true;
+    return !recent.some(
+      (prev) =>
+        prev.type === evt.type &&
+        prev.stage === evt.stage &&
+        prev.script === evt.script,
+    );
+  });
+}
+
 export interface EvaluateOptions {
   actor: "cron" | "api";
   readOnly?: boolean;
@@ -714,12 +809,14 @@ export async function evaluateSpendGuard(
   const now = options.now ?? new Date();
   const capturedAt = now.toISOString();
   const period = getBillingPeriod(now, config.billingDay);
+  const adHocDryRun = options.dryRunOverride === true;
   const effectiveDryRun = options.dryRunOverride ?? config.dryRun;
 
-  const [override, killedMap, prevMetrics, collected] = await Promise.all([
+  const [override, killedMap, prevMetrics, previousSnapshot, collected] = await Promise.all([
     getCycleOverride(env.GUARD_KV, period.periodKey),
     listKilledRecords(env.GUARD_KV),
     getPrevMetrics(env.GUARD_KV),
+    options.readOnly ? getLastSnapshot(env.GUARD_KV) : Promise.resolve(null),
     collectAccountUsage(env, config, period),
   ]);
 
@@ -739,8 +836,8 @@ export async function evaluateSpendGuard(
   const driftedUnderLimit = new Set<string>();
 
   if (!options.readOnly) {
-    // Detect any KILLED:* script that CI redeployed over the stub
-    const drifts = await detectRedeployedDrifts(env, killedMap);
+    // Detect any KILLED:* script that CI redeployed over the stub (do not persist during ad-hoc dry run!)
+    const drifts = await detectRedeployedDrifts(env, killedMap, { persist: !adHocDryRun });
 
     if (stage === "ok" || stage === "warn") {
       for (const drift of drifts) {
@@ -750,18 +847,21 @@ export async function evaluateSpendGuard(
           action: "ci_redeployed_under_limit",
           reason: `CI redeployed while spend is in stage "${stage}" — keeping live`,
         });
-        auditEvents.push({
-          id: crypto.randomUUID(),
-          at: capturedAt,
-          type: "ci_redeployed_under_limit",
-          stage,
-          script: drift.script,
-          actor: options.actor,
-          summary: `${drift.script} was redeployed by CI while under kill threshold (no re-kill).`,
-        });
+        // Only write audit entry when drift is newly observed (prevents 5-minute audit flooding)
+        if (!adHocDryRun && drift.isNewDrift) {
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: capturedAt,
+            type: "ci_redeployed_under_limit",
+            stage,
+            script: drift.script,
+            actor: options.actor,
+            summary: `${drift.script} was redeployed by CI while under kill threshold (no re-kill).`,
+          });
+        }
       }
 
-      if (stage === "warn") {
+      if (stage === "warn" && !adHocDryRun) {
         auditEvents.push({
           id: crypto.randomUUID(),
           at: capturedAt,
@@ -770,6 +870,7 @@ export async function evaluateSpendGuard(
           actor: options.actor,
           summary: `Spend reached WARN stage ($${pricing.totalOverageUsd.toFixed(4)} overage).`,
         });
+        const alertCategory = effectiveDryRun ? "dry_run" : "warn";
         const alertMsg = formatStageAlert({
           accountId: config.accountId,
           stage,
@@ -781,7 +882,7 @@ export async function evaluateSpendGuard(
           topResources: pricing.topResources,
           actions,
         });
-        await sendAlert(env, "warn", `${period.periodKey}:warn`, alertMsg);
+        await sendAlert(env, alertCategory, `${period.periodKey}:${alertCategory}:warn`, alertMsg);
       }
     } else {
       // Stage soft_kill or hard_kill:
@@ -848,15 +949,17 @@ export async function evaluateSpendGuard(
 
         for (const warn of selection.unstubbableWarnings) {
           actions.push(warn);
-          auditEvents.push({
-            id: crypto.randomUUID(),
-            at: capturedAt,
-            type: "unstubbable_warning",
-            stage,
-            script: warn.script,
-            actor: options.actor,
-            summary: `${warn.script}: ${warn.reason}`,
-          });
+          if (!adHocDryRun) {
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: capturedAt,
+              type: "unstubbable_warning",
+              stage,
+              script: warn.script,
+              actor: options.actor,
+              summary: `${warn.script}: ${warn.reason}`,
+            });
+          }
         }
 
         for (const target of selection.targets) {
@@ -868,15 +971,17 @@ export async function evaluateSpendGuard(
               action: "dry_run",
               reason: `Stage soft_kill candidate: ${reason}`,
             });
-            auditEvents.push({
-              id: crypto.randomUUID(),
-              at: capturedAt,
-              type: "dry_run",
-              stage,
-              script: target.script.name,
-              actor: options.actor,
-              summary: `[DRY-RUN] Would stub ${target.script.name}: ${reason}`,
-            });
+            if (!adHocDryRun) {
+              auditEvents.push({
+                id: crypto.randomUUID(),
+                at: capturedAt,
+                type: "dry_run",
+                stage,
+                script: target.script.name,
+                actor: options.actor,
+                summary: `[DRY-RUN] Would stub ${target.script.name}: ${reason}`,
+              });
+            }
             continue;
           }
           const res = await killScript(env, config, target.script.name, reason, {
@@ -922,15 +1027,17 @@ export async function evaluateSpendGuard(
               reason: hardReason,
               detail: s.unstubbableReason,
             });
-            auditEvents.push({
-              id: crypto.randomUUID(),
-              at: capturedAt,
-              type: "unstubbable_warning",
-              stage,
-              script: s.name,
-              actor: options.actor,
-              summary: `Cannot stub ${s.name} during hard_kill: ${s.unstubbableReason}`,
-            });
+            if (!adHocDryRun) {
+              auditEvents.push({
+                id: crypto.randomUUID(),
+                at: capturedAt,
+                type: "unstubbable_warning",
+                stage,
+                script: s.name,
+                actor: options.actor,
+                summary: `Cannot stub ${s.name} during hard_kill: ${s.unstubbableReason}`,
+              });
+            }
             continue;
           }
           if (toRekillOrRetry.has(s.name)) continue;
@@ -943,15 +1050,17 @@ export async function evaluateSpendGuard(
               action: "dry_run",
               reason: `Would hard-kill: ${hardReason}`,
             });
-            auditEvents.push({
-              id: crypto.randomUUID(),
-              at: capturedAt,
-              type: "dry_run",
-              stage,
-              script: s.name,
-              actor: options.actor,
-              summary: `[DRY-RUN] Would hard-kill ${s.name}`,
-            });
+            if (!adHocDryRun) {
+              auditEvents.push({
+                id: crypto.randomUUID(),
+                at: capturedAt,
+                type: "dry_run",
+                stage,
+                script: s.name,
+                actor: options.actor,
+                summary: `[DRY-RUN] Would hard-kill ${s.name}`,
+              });
+            }
             continue;
           }
 
@@ -972,39 +1081,47 @@ export async function evaluateSpendGuard(
         }
       }
 
-      // Send alerts for killed / rekilled / dry_run / unstubbable / error actions
-      const alertable = actions.filter((a) =>
-        ["killed", "rekilled", "dry_run", "unstubbable", "error"].includes(a.action),
-      );
-      if (alertable.length > 0) {
-        const category = effectiveDryRun ? "dry_run" : stage;
-        const sig = `${period.periodKey}:${category}:${alertable
-          .map((a) => `${a.script}:${a.action}`)
-          .sort()
-          .join(",")}`;
-        const alertMsg = formatStageAlert({
-          accountId: config.accountId,
-          stage,
-          basePlanUsd: config.basePlanUsd,
-          totalOverageUsd: pricing.totalOverageUsd,
-          effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
-          dryRun: effectiveDryRun,
-          services: Object.values(pricing.services),
-          topResources: pricing.topResources,
-          actions: alertable,
-        });
-        await sendAlert(env, category, sig, alertMsg);
+      // Send alerts for killed / rekilled / dry_run / unstubbable / error actions (skip on ad-hoc API dry-run!)
+      if (!adHocDryRun) {
+        const alertable = actions.filter((a) =>
+          ["killed", "rekilled", "dry_run", "unstubbable", "error"].includes(a.action),
+        );
+        if (alertable.length > 0) {
+          const category = effectiveDryRun ? "dry_run" : stage;
+          const sig = `${period.periodKey}:${category}:${alertable
+            .map((a) => `${a.script}:${a.action}`)
+            .sort()
+            .join(",")}`;
+          const alertMsg = formatStageAlert({
+            accountId: config.accountId,
+            stage,
+            basePlanUsd: config.basePlanUsd,
+            totalOverageUsd: pricing.totalOverageUsd,
+            effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
+            dryRun: effectiveDryRun,
+            services: Object.values(pricing.services),
+            topResources: pricing.topResources,
+            actions: alertable,
+          });
+          await sendAlert(env, category, sig, alertMsg);
+        }
       }
     }
 
-    // Only update PREV_METRICS during non-readOnly checks so Dashboard refresh never erases cron active delta!
-    await savePrevMetrics(env.GUARD_KV, buildPrevMetrics(period.periodKey, capturedAt, collected.raw));
-    await appendAuditEvents(env.GUARD_KV, auditEvents);
+    // Only update PREV_METRICS and AUDIT_LOG during real checks (never during ad-hoc Dry Check!)
+    if (!adHocDryRun) {
+      const existingAudit = await getAuditLog(env.GUARD_KV);
+      const dedupedAudit = dedupeAuditEvents(existingAudit, auditEvents);
+      await Promise.all([
+        savePrevMetrics(env.GUARD_KV, buildPrevMetrics(period.periodKey, capturedAt, collected.raw)),
+        appendAuditEvents(env.GUARD_KV, dedupedAudit),
+      ]);
+    }
   }
 
   // Reload killed records so snapshot reflects latest state after any kills/rekills
-  const latestKilledMap = await listKilledRecords(env.GUARD_KV);
-  const killedObj: Record<string, KilledRecord> = {};
+  const latestKilledMap = adHocDryRun ? killedMap : await listKilledRecords(env.GUARD_KV);
+  const killedObj: Record<string, KilledRecord> = Object.create(null);
   for (const [k, v] of latestKilledMap.entries()) {
     killedObj[k] = v;
   }
@@ -1055,43 +1172,45 @@ export async function evaluateSpendGuard(
     resources,
     nativeSpendPolicies: collected.nativeSpendPolicies,
     killed: killedObj,
-    lastActions: actions,
+    lastActions: options.readOnly ? (previousSnapshot?.lastActions ?? []) : actions,
   };
 
-  // Persist snapshot & daily history point
-  let d1ReadTotal = 0;
-  let d1WriteTotal = 0;
-  for (const o of collected.raw.d1Ops.values()) {
-    d1ReadTotal += o.rowsRead;
-    d1WriteTotal += o.rowsWritten;
-  }
-  let workerReqTotal = 0;
-  let workerCpuTotal = 0;
-  for (const w of collected.raw.workers.values()) {
-    workerReqTotal += w.requests;
-    workerCpuTotal += w.cpuTimeUs / 1_000;
-  }
-  const serviceOverages: Partial<Record<ServiceId, number>> = {};
-  for (const svc of Object.values(pricing.services)) {
-    if (svc.overageUsd > 0) serviceOverages[svc.id] = svc.overageUsd;
-  }
+  // Persist snapshot & daily history point (skip on ad-hoc Dry Check so LAST_SNAPSHOT stays clean!)
+  if (!adHocDryRun) {
+    let d1ReadTotal = 0;
+    let d1WriteTotal = 0;
+    for (const o of collected.raw.d1Ops.values()) {
+      d1ReadTotal += o.rowsRead;
+      d1WriteTotal += o.rowsWritten;
+    }
+    let workerReqTotal = 0;
+    let workerCpuTotal = 0;
+    for (const w of collected.raw.workers.values()) {
+      workerReqTotal += w.requests;
+      workerCpuTotal += w.cpuTimeUs / 1_000;
+    }
+    const serviceOverages: Partial<Record<ServiceId, number>> = Object.create(null);
+    for (const svc of Object.values(pricing.services)) {
+      if (svc.overageUsd > 0) serviceOverages[svc.id] = svc.overageUsd;
+    }
 
-  const dailyPoint: DailyHistoryPoint = {
-    date: capturedAt.slice(0, 10),
-    periodKey: period.periodKey,
-    updatedAt: capturedAt,
-    totalOverageUsd: pricing.totalOverageUsd,
-    d1RowsRead: d1ReadTotal,
-    d1RowsWritten: d1WriteTotal,
-    workerRequests: workerReqTotal,
-    workerCpuMs: Math.round(workerCpuTotal),
-    serviceOverages,
-  };
+    const dailyPoint: DailyHistoryPoint = {
+      date: capturedAt.slice(0, 10),
+      periodKey: period.periodKey,
+      updatedAt: capturedAt,
+      totalOverageUsd: pricing.totalOverageUsd,
+      d1RowsRead: d1ReadTotal,
+      d1RowsWritten: d1WriteTotal,
+      workerRequests: workerReqTotal,
+      workerCpuMs: Math.round(workerCpuTotal),
+      serviceOverages,
+    };
 
-  await Promise.all([
-    saveLastSnapshot(env.GUARD_KV, snapshot),
-    saveDailyPoint(env.GUARD_KV, dailyPoint),
-  ]);
+    await Promise.all([
+      saveLastSnapshot(env.GUARD_KV, snapshot),
+      saveDailyPoint(env.GUARD_KV, dailyPoint),
+    ]);
+  }
 
   return snapshot;
 }

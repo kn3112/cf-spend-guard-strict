@@ -79,6 +79,7 @@ export interface ScriptBindings {
   queueProducers: string[];
   queueConsumers: string[];
   workflows: string[];
+  workflowsOwned?: string[];
 }
 
 export interface ScriptInfo {
@@ -103,6 +104,7 @@ export interface KilledRecord {
   stubVersionId: string;
   redeployedVersion?: VersionAllocation[];
   redeployedAt?: string;
+  ciRedeployedLive?: boolean;
   killedAt: string;
   updatedAt: string;
   reason: string;

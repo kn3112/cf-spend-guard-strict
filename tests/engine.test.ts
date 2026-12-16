@@ -433,4 +433,140 @@ describe("evaluateSpendGuard end-to-end stages", () => {
     expect(killedOut).not.toContain("do-owner");
     expect(await getKilledRecord(testEnv.GUARD_KV, "app-one")).not.toBeNull();
   });
+
+  it("I1: Stage 2 soft_kill NEVER stubs a Worker with active requests when Workers overage is $0 and D1 static storage caused overage", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    // Workers has tiny active traffic (100 -> 101 req): $0 overage (under 10M quota)
+    raw.workers.set("harmless-api", { requests: 101, cpuTimeUs: 10_000 });
+    // D1 static storage causes $1.50 overage (7 GB-mo)
+    raw.d1DailyStorage.set(
+      "db-static",
+      Array.from({ length: 30 }, (_, i) => ({
+        date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+        bytes: 7e9,
+      })),
+    );
+    const prev: PrevMetricsSnapshot = {
+      periodKey: "2026-12-01",
+      capturedAt: "2026-12-16T00:00:00Z",
+      workers: { "harmless-api": { requests: 100, cpuMs: 9 } },
+      d1: {},
+      kv: {},
+      durableObjects: {},
+      r2: {},
+      queues: {},
+      vectorize: {},
+      ai: { totalNeurons: 0, byModel: {} },
+      observability: {},
+    };
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: prev,
+      periodKey: "2026-12-01",
+      scripts: [makeScript("harmless-api")],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map(),
+    });
+    expect(selection.targets).toHaveLength(0);
+  });
+
+  it("spares Queue consumer in Stage 2 when Queue producer is ALREADY killed on a prior cron run", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    raw.queuesOps.set("q-1", { name: "events-q", ops: 4_000_000 });
+
+    const qProducer = makeScript("ingest-producer", {
+      bindings: { ...createEmptyBindings(), queueProducers: ["events-q"] },
+    });
+    const qConsumer = makeScript("batch-consumer", {
+      bindings: { ...createEmptyBindings(), queueConsumers: ["events-q"] },
+    });
+    const killedMap = new Map([
+      [
+        "ingest-producer",
+        {
+          status: "killed" as const,
+          previous: [{ version_id: "v1", percentage: 100 }],
+          stubVersionId: "stub-1",
+          killedAt: "2026-12-16T00:00:00Z",
+          updatedAt: "2026-12-16T00:00:00Z",
+          reason: "run 1",
+        },
+      ],
+    ]);
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: null,
+      periodKey: "2026-12-01",
+      scripts: [qProducer, qConsumer],
+      killedMap,
+      exemptScripts: new Set(),
+      queuesById: new Map([["q-1", { queue_id: "q-1", queue_name: "events-q" }]]),
+    });
+    expect(selection.targets).toHaveLength(0);
+  });
+
+  it("I2 & I3: ad-hoc dryRunOverride does not clobber PREV_METRICS or LAST_SNAPSHOT, and repeated drift does not flood AUDIT_LOG", async () => {
+    const testEnv = makeTestEnv();
+    await savePrevMetrics(testEnv.GUARD_KV, {
+      periodKey: "2026-12-01",
+      capturedAt: "2026-12-15T23:50:00Z",
+      workers: { "app-x": { requests: 500, cpuMs: 10 } },
+      d1: {},
+      kv: {},
+      durableObjects: {},
+      r2: {},
+      queues: {},
+      vectorize: {},
+      ai: { totalNeurons: 0, byModel: {} },
+      observability: {},
+    });
+    await saveKilledRecord(testEnv.GUARD_KV, "app-x", {
+      status: "killed",
+      previous: [{ version_id: "orig-x", percentage: 100 }],
+      stubVersionId: "stub-x",
+      killedAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+      reason: "spike",
+    });
+
+    mockCfAccount({
+      workerRequests: 1_000,
+      scripts: [{ id: "app-x" }, { id: "cf-spend-guard" }],
+      liveVersionByScript: { "app-x": "ci-fix-v2" },
+    });
+
+    // Ad-hoc dry run must NOT touch PREV_METRICS or KILLED:app-x
+    await evaluateSpendGuard(testEnv, {
+      actor: "api",
+      dryRunOverride: true,
+      now: new Date("2026-12-16T00:00:00Z"),
+    });
+    const prevAfterDry = await testEnv.GUARD_KV.get<{ capturedAt: string }>("PREV_METRICS", "json");
+    expect(prevAfterDry?.capturedAt).toBe("2026-12-15T23:50:00Z");
+
+    // Two real cron runs under limit -> only ONE ci_redeployed_under_limit audit entry
+    await evaluateSpendGuard(testEnv, { actor: "cron", now: new Date("2026-12-16T00:05:00Z") });
+    await evaluateSpendGuard(testEnv, { actor: "cron", now: new Date("2026-12-16T00:10:00Z") });
+    const audit = await getAuditLog(testEnv.GUARD_KV);
+    const driftLogs = audit.filter((e) => e.type === "ci_redeployed_under_limit" && e.script === "app-x");
+    expect(driftLogs).toHaveLength(1);
+
+    // Read-only refresh preserves CI-Redeployed status
+    const refreshed = await evaluateSpendGuard(testEnv, {
+      actor: "api",
+      readOnly: true,
+      now: new Date("2026-12-16T00:11:00Z"),
+    });
+    expect(refreshed.resources.workers.find((w) => w.name === "app-x")?.status).toBe("CI-Redeployed");
+  });
 });

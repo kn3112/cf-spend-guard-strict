@@ -970,7 +970,7 @@ function updateRestoreTargetInfo() {
     return;
   }
 
-  const rec = killed[script];
+  const rec = Object.hasOwn(killed, script) ? killed[script] : null;
   prevMeta.textContent = rec?.previous?.[0]?.version_id
     ? `Version ${rec.previous[0].version_id.slice(0, 12)}… (killed ${fmtDateTime(rec.killedAt)})`
     : "Original pre-kill version";
@@ -997,7 +997,8 @@ function openRestoreDialog(preselectScript = null) {
   clearNode(select);
   select.append(el("option", { value: "__ALL__", textContent: `All stubbed Workers (${names.length})` }));
   for (const name of names) {
-    const status = killed[name]?.redeployedVersion?.length ? " [CI-Redeployed]" : "";
+    const rec = Object.hasOwn(killed, name) ? killed[name] : null;
+    const status = rec?.redeployedVersion?.length ? " [CI-Redeployed]" : "";
     select.append(el("option", { value: name, textContent: `${name}${status}` }));
   }
   select.value = preselectScript && names.includes(preselectScript) ? preselectScript : "__ALL__";
@@ -1076,7 +1077,13 @@ function wireEvents() {
       });
       keyInput.value = "";
       showDashboard();
-      await loadDashboardData(false);
+      try {
+        await loadDashboardData(false);
+      } catch (loadErr) {
+        if (loadErr.message !== "Unauthorized") {
+          showBanner(`Signed in, but failed to load usage data: ${loadErr.message}`, "error");
+        }
+      }
     } catch (err) {
       showLogin(err.message);
     } finally {
@@ -1130,7 +1137,7 @@ function wireEvents() {
   document.getElementById("btn-override-clear").addEventListener("click", async () => {
     try {
       await apiJson("/api/budget-override", { method: "POST", body: JSON.stringify({ clear: true }) });
-      showBanner("Cleared mid-cycle override; reverted to base $6.00 budget.", "ok");
+      showBanner("Cleared mid-cycle override; reverted to base budget.", "ok");
       await loadDashboardData(false);
     } catch (err) {
       showBanner(`Clear override failed: ${err.message}`, "error");
@@ -1238,10 +1245,18 @@ function wireEvents() {
     try {
       const res = await apiJson("/api/restore", { method: "POST", body: JSON.stringify(body) });
       document.getElementById("dialog-restore").close();
-      if (res.warning === "overage_still_above_threshold") {
-        showBanner(`Restored (${target}), WARNING: ${res.warningDetail}`, "warn");
+      const results = res.results || [];
+      const okCount = results.filter((r) => r.restored).length;
+      const failed = results.filter((r) => !r.restored && !r.skipped);
+      if (failed.length > 0) {
+        const errSummary = failed.map((f) => `${f.script}: ${f.error || "failed"}`).join("; ");
+        showBanner(
+          `Restore (${target}): ${okCount} succeeded, ${failed.length} failed — ${errSummary}`,
+          okCount > 0 ? "warn" : "error",
+        );
+      } else if (res.warning === "overage_still_above_threshold") {
+        showBanner(`Restored ${okCount} Worker(s) (${target}), WARNING: ${res.warningDetail}`, "warn");
       } else {
-        const okCount = (res.results || []).filter((r) => r.restored).length;
         showBanner(`Restored ${okCount} Worker(s) using "${target}" version.`, "ok");
       }
       await loadDashboardData(true);
@@ -1263,19 +1278,34 @@ function wireEvents() {
     try {
       if (ctx.mode === "all") {
         const confirm = document.getElementById("input-kill-confirm").value.trim();
-        await apiJson("/api/kill-all", {
+        const res = await apiJson("/api/kill-all", {
           method: "POST",
           body: JSON.stringify({ confirm, reason }),
         });
         document.getElementById("dialog-kill").close();
-        showBanner("Emergency KILL_ALL executed.", "warn");
+        const errors = (res.actions || []).filter((a) => a.action === "error");
+        if (errors.length > 0) {
+          showBanner(
+            `Emergency KILL_ALL completed with ${errors.length} error(s): ${errors.map((x) => `${x.script} (${x.detail || "error"})`).join("; ")}`,
+            "error",
+          );
+        } else {
+          showBanner("Emergency KILL_ALL executed.", "warn");
+        }
       } else {
         const res = await apiJson("/api/kill", {
           method: "POST",
           body: JSON.stringify({ script: ctx.scriptName, reason }),
         });
         document.getElementById("dialog-kill").close();
-        showBanner(`Stubbed ${ctx.scriptName}: ${res.result?.action || "done"}.`, "warn");
+        if (!res.ok) {
+          showBanner(
+            `Could not stub ${ctx.scriptName}: ${res.result?.action || "error"}${res.result?.detail ? ` — ${res.result.detail}` : ""}`,
+            "error",
+          );
+        } else {
+          showBanner(`Stubbed ${ctx.scriptName}: ${res.result?.action || "done"}.`, "warn");
+        }
       }
       await loadDashboardData(true);
     } catch (err) {
@@ -1292,12 +1322,18 @@ async function bootstrap() {
     );
     if (session?.authenticated) {
       showDashboard();
-      await loadDashboardData(false);
+      try {
+        await loadDashboardData(false);
+      } catch (loadErr) {
+        if (loadErr.message !== "Unauthorized") {
+          showBanner(`Failed to load dashboard data: ${loadErr.message}`, "error");
+        }
+      }
     } else {
       showLogin(session?.error || "");
     }
-  } catch {
-    showLogin();
+  } catch (err) {
+    showLogin(err instanceof Error ? err.message : "Unable to check session");
   }
 }
 

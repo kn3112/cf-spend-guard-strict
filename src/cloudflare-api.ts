@@ -245,6 +245,55 @@ interface CfVersionDetail {
   };
 }
 
+interface CfPaginatedEnvelope<T> extends CfEnvelope<T[]> {
+  result_info?: {
+    page?: number;
+    per_page?: number;
+    total_pages?: number;
+  };
+}
+
+export async function cfFetchAllPages<T>(
+  env: Env,
+  path: string,
+  maxPages = 20,
+): Promise<T[]> {
+  const token = requireCfToken(env);
+  const accountId = (env.CF_ACCOUNT_ID ?? "").trim();
+  const base = `${CF_API_BASE}/accounts/${encodeURIComponent(accountId)}${path}`;
+  const sep = path.includes("?") ? "&" : "?";
+  const all: T[] = [];
+
+  for (let page = 1; page <= maxPages; page++) {
+    const url = page === 1 ? `${base}${sep}per_page=100` : `${base}${sep}per_page=100&page=${page}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(CF_FETCH_TIMEOUT_MS),
+    });
+    const text = await res.text();
+    let json: CfPaginatedEnvelope<T> | null = null;
+    try {
+      json = text ? (JSON.parse(text) as CfPaginatedEnvelope<T>) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const codes = extractCodes(json?.errors);
+      const detail = json?.errors
+        ? JSON.stringify(json.errors)
+        : text.slice(0, 300) || res.statusText;
+      throw new CloudflareApiError(`GET ${path} -> ${res.status} ${detail}`, res.status, codes, path);
+    }
+    if (Array.isArray(json?.result)) {
+      all.push(...json.result);
+    }
+    const totalPages = json?.result_info?.total_pages ?? 1;
+    if (page >= totalPages) break;
+  }
+
+  return all;
+}
+
 export function createEmptyBindings(): ScriptBindings {
   return {
     d1: [],
@@ -257,6 +306,7 @@ export function createEmptyBindings(): ScriptBindings {
     queueProducers: [],
     queueConsumers: [],
     workflows: [],
+    workflowsOwned: [],
   };
 }
 
@@ -269,6 +319,7 @@ function parseBindings(scriptName: string, entries: CfBindingEntry[]): ScriptBin
   const doExternalMap = new Map<string, { className: string; scriptName: string }>();
   const queueProducers = new Set<string>();
   const workflows = new Set<string>();
+  const workflowsOwned = new Set<string>();
   let ai = false;
 
   for (const b of entries) {
@@ -312,7 +363,12 @@ function parseBindings(scriptName: string, entries: CfBindingEntry[]): ScriptBin
         break;
       }
       case "workflow": {
-        if (b.workflow_name) workflows.add(b.workflow_name);
+        if (b.workflow_name) {
+          workflows.add(b.workflow_name);
+          if (!b.script_name || b.script_name === scriptName) {
+            workflowsOwned.add(b.workflow_name);
+          }
+        }
         break;
       }
       default:
@@ -331,6 +387,7 @@ function parseBindings(scriptName: string, entries: CfBindingEntry[]): ScriptBin
     queueProducers: [...queueProducers],
     queueConsumers: [],
     workflows: [...workflows],
+    workflowsOwned: [...workflowsOwned],
   };
 }
 
@@ -373,9 +430,9 @@ export async function listScriptsWithBindings(
 ): Promise<ScriptsDiscoveryResult> {
   const [scriptsRes, doNamespacesRes, workflowsRes, queuesRes] = await Promise.allSettled([
     cfFetch<CfScriptSummary[]>(env, "/workers/scripts"),
-    cfFetch<CfDoNamespace[]>(env, "/workers/durable_objects/namespaces"),
-    cfFetch<CfWorkflowSummary[]>(env, "/workflows"),
-    cfFetch<CfQueueSummary[]>(env, "/queues"),
+    cfFetchAllPages<CfDoNamespace>(env, "/workers/durable_objects/namespaces"),
+    cfFetchAllPages<CfWorkflowSummary>(env, "/workflows"),
+    cfFetchAllPages<CfQueueSummary>(env, "/queues"),
   ]);
 
   if (scriptsRes.status === "rejected") {
@@ -430,7 +487,11 @@ export async function listScriptsWithBindings(
       }
 
       if (!bindings) {
-        bindings = await fetchLiveBindings(env, s.id).catch((err) => {
+        let fetchedOk = false;
+        try {
+          bindings = await fetchLiveBindings(env, s.id);
+          fetchedOk = true;
+        } catch (err) {
           console.error(
             JSON.stringify({
               message: "bindings fetch failed",
@@ -438,9 +499,10 @@ export async function listScriptsWithBindings(
               error: err instanceof Error ? err.message : String(err),
             }),
           );
-          return createEmptyBindings();
-        });
-        if (etag) {
+          bindings = createEmptyBindings();
+        }
+        // Only cache bindings when fetch succeeded (never poison cache with empty bindings!)
+        if (fetchedOk && etag) {
           await saveBindingCache(env.GUARD_KV, s.id, {
             etag,
             bindings,
@@ -458,7 +520,8 @@ export async function listScriptsWithBindings(
       const hasModules = s.has_modules !== false;
       const ownsDurableObjects =
         Boolean(s.migration_tag) || doOwnerScripts.has(s.id) || mergedBindings.doOwned.length > 0;
-      const ownsWorkflows = workflowOwnerScripts.has(s.id);
+      const ownsWorkflows =
+        workflowOwnerScripts.has(s.id) || (mergedBindings.workflowsOwned?.length ?? 0) > 0;
 
       let unstubbableReason: string | null = null;
       if (s.id === config.selfScriptName) {

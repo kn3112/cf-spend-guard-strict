@@ -143,8 +143,8 @@ export function accruedStorageGBMonth(
   const byDate = new Map<string, number>();
   for (const point of dailyPeaks) {
     const bytes = Math.max(0, point.bytes);
-    const prev = byDate.get(point.date) ?? 0;
-    if (bytes > prev) {
+    const prev = byDate.get(point.date);
+    if (prev === undefined || bytes > prev) {
       byDate.set(point.date, bytes);
     }
   }
@@ -160,9 +160,10 @@ export function accruedStorageGBMonth(
     }
   }
 
+  const accruedGBMo = totalDailyGB / daysInCycle;
   return {
-    accruedGBMo: totalDailyGB / daysInCycle,
-    projectedEomGBMo: latestBytes / BYTES_PER_GB,
+    accruedGBMo,
+    projectedEomGBMo: Math.max(accruedGBMo, latestBytes / BYTES_PER_GB),
   };
 }
 
@@ -408,7 +409,7 @@ export function calculatePricing(raw: RawUsageData, options: PricingOptions): Pr
   const workersSummary: ServiceCostSummary = {
     id: "workers",
     label: "Workers",
-    ...resolveStatus(raw, "workers", workerRequests > 0 || workerCpuMs > 0),
+    ...resolveStatus(raw, "workers", combinedRequests > 0 || workerCpuMs > 0),
     overageUsd: workersOverage,
     metrics: [workersReqMetric, workersCpuMetric],
     topResources: workersTop.slice(0, 10),
@@ -765,6 +766,8 @@ export function calculatePricing(raw: RawUsageData, options: PricingOptions): Pr
     (doMetrics.find((m) => m.key === "sqlite_storage_gb_mo")?.projectedEomOverageUsd ?? 0) +
       (doMetrics.find((m) => m.key === "legacy_storage_gb_mo")?.projectedEomOverageUsd ?? 0),
   );
+  const metricOverageByKey = new Map<string, number>();
+  for (const m of doMetrics) metricOverageByKey.set(m.key, m.overageUsd);
   const doIds = new Set<string>([
     ...raw.doOps.keys(),
     ...doSqliteStorage.perResource.keys(),
@@ -782,23 +785,44 @@ export function calculatePricing(raw: RawUsageData, options: PricingOptions): Pr
         legacyDeletes: 0,
       };
       const gbS = (ops.activeTimeUs / 1_000_000) * 0.125;
-      const reqM = doMetrics[0]!.overageUsd;
-      const durM = doMetrics[1]!.overageUsd;
-      const sqlRM = doMetrics[2]!.overageUsd;
-      const sqlWM = doMetrics[3]!.overageUsd;
+      const sqliteSt = doSqliteStorage.perResource.get(id)?.accruedGBMo ?? 0;
+      const legacySt = doLegacyStorage.perResource.get(id)?.accruedGBMo ?? 0;
       const share =
-        (doReq > 0 ? (ops.requests / doReq) * reqM : 0) +
-        (doGBs > 0 ? (gbS / doGBs) * durM : 0) +
-        (doSqliteRead > 0 ? (ops.sqliteRowsRead / doSqliteRead) * sqlRM : 0) +
-        (doSqliteWrite > 0 ? (ops.sqliteRowsWritten / doSqliteWrite) * sqlWM : 0);
+        (doReq > 0 ? (ops.requests / doReq) * (metricOverageByKey.get("requests") ?? 0) : 0) +
+        (doGBs > 0 ? (gbS / doGBs) * (metricOverageByKey.get("duration_gb_s") ?? 0) : 0) +
+        (doSqliteRead > 0
+          ? (ops.sqliteRowsRead / doSqliteRead) * (metricOverageByKey.get("sqlite_rows_read") ?? 0)
+          : 0) +
+        (doSqliteWrite > 0
+          ? (ops.sqliteRowsWritten / doSqliteWrite) *
+            (metricOverageByKey.get("sqlite_rows_written") ?? 0)
+          : 0) +
+        (doSqliteStorage.totalAccruedGBMo > 0
+          ? (sqliteSt / doSqliteStorage.totalAccruedGBMo) *
+            (metricOverageByKey.get("sqlite_storage_gb_mo") ?? 0)
+          : 0) +
+        (doLegacyRead > 0
+          ? (ops.legacyReads / doLegacyRead) * (metricOverageByKey.get("legacy_reads") ?? 0)
+          : 0) +
+        (doLegacyWrite > 0
+          ? (ops.legacyWrites / doLegacyWrite) * (metricOverageByKey.get("legacy_writes") ?? 0)
+          : 0) +
+        (doLegacyDelete > 0
+          ? (ops.legacyDeletes / doLegacyDelete) * (metricOverageByKey.get("legacy_deletes") ?? 0)
+          : 0) +
+        (doLegacyStorage.totalAccruedGBMo > 0
+          ? (legacySt / doLegacyStorage.totalAccruedGBMo) *
+            (metricOverageByKey.get("legacy_storage_gb_mo") ?? 0)
+          : 0);
+      const totalSt = sqliteSt + legacySt;
       return {
         id,
         name: raw.doNames.get(id) ?? id,
         service: "durable_objects" as const,
         overageUsd: roundUsd(share),
-        usageSummary: `${ops.requests.toLocaleString("en-US")} req · ${gbS.toFixed(1)} GB-s`,
-        primaryValue: gbS > 0 ? gbS : ops.requests,
-        unit: gbS > 0 ? "GB-s" : "req",
+        usageSummary: `${ops.requests.toLocaleString("en-US")} req · ${gbS.toFixed(1)} GB-s · ${totalSt.toFixed(3)} GB-mo`,
+        primaryValue: gbS > 0 ? gbS : totalSt > 0 ? totalSt : ops.requests,
+        unit: gbS > 0 ? "GB-s" : totalSt > 0 ? "GB-mo" : "req",
       };
     })
     .sort((a, b) => b.overageUsd - a.overageUsd || b.primaryValue - a.primaryValue);
@@ -809,7 +833,12 @@ export function calculatePricing(raw: RawUsageData, options: PricingOptions): Pr
     ...resolveStatus(
       raw,
       "durable_objects",
-      doReq > 0 || doGBs > 0 || doSqliteRead > 0 || doSqliteStorage.totalAccruedGBMo > 0 || hasLegacyDo,
+      doReq > 0 ||
+        doGBs > 0 ||
+        doSqliteRead > 0 ||
+        doSqliteWrite > 0 ||
+        doSqliteStorage.totalAccruedGBMo > 0 ||
+        hasLegacyDo,
     ),
     overageUsd: doOverage,
     projectedEomStorageOverageUsd: doProjectedStorageOverage,

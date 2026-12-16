@@ -109,6 +109,13 @@ export async function sendAlert(
   const succeededChannels: string[] = [];
   const failedChannels: string[] = [];
 
+  const redact = (text: string): string => {
+    let out = text;
+    if (tgToken) out = out.replaceAll(tgToken, "[REDACTED_TG_TOKEN]");
+    if (webhookUrl) out = out.replaceAll(webhookUrl, "[REDACTED_WEBHOOK]");
+    return out;
+  };
+
   await Promise.all(
     channels.map(async (channel) => {
       try {
@@ -120,22 +127,19 @@ export async function sendAlert(
         } else {
           const errText = await res.text().catch(() => "");
           failedChannels.push(channel.name);
-          // Never log Telegram URL or bot token!
+          // Never log Telegram bot token or Discord webhook URL!
           console.error(
             JSON.stringify({
               message: "alert delivery failed",
               channel: channel.name,
               status: res.status,
-              detail: errText.slice(0, 200),
+              detail: redact(errText).slice(0, 200),
             }),
           );
         }
       } catch (err) {
         failedChannels.push(channel.name);
-        const safeErr =
-          err instanceof Error
-            ? err.message.replaceAll(tgToken || "__NO_TG__", "[REDACTED]")
-            : "network error";
+        const safeErr = err instanceof Error ? redact(err.message) : "network error";
         console.error(
           JSON.stringify({
             message: "alert request error",

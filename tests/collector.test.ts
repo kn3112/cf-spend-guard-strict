@@ -70,8 +70,9 @@ describe("listScriptsWithBindings and BINDING_CACHE", () => {
 
     const mockFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
 
-      if (url.endsWith("/workers/scripts")) {
+      if (pathname.endsWith("/workers/scripts")) {
         return jsonRes({
           success: true,
           result: [
@@ -81,16 +82,16 @@ describe("listScriptsWithBindings and BINDING_CACHE", () => {
           ],
         });
       }
-      if (url.endsWith("/workers/durable_objects/namespaces")) {
+      if (pathname.endsWith("/workers/durable_objects/namespaces")) {
         return jsonRes({
           success: true,
           result: [{ id: "do-ns-1", name: "ROOM_DO", script: "do-owner", class: "RoomDO", use_sqlite: true }],
         });
       }
-      if (url.endsWith("/workflows")) {
+      if (pathname.endsWith("/workflows")) {
         return jsonRes({ success: true, result: [] });
       }
-      if (url.endsWith("/queues")) {
+      if (pathname.endsWith("/queues")) {
         return jsonRes({
           success: true,
           result: [
@@ -102,14 +103,14 @@ describe("listScriptsWithBindings and BINDING_CACHE", () => {
           ],
         });
       }
-      if (url.includes("/workers/scripts/api-worker/deployments")) {
+      if (pathname.includes("/workers/scripts/api-worker/deployments")) {
         deploymentCalls++;
         return jsonRes({
           success: true,
           result: { deployments: [{ versions: [{ version_id: "ver-1", percentage: 100 }] }] },
         });
       }
-      if (url.includes("/workers/scripts/api-worker/versions/ver-1")) {
+      if (pathname.includes("/workers/scripts/api-worker/versions/ver-1")) {
         return jsonRes({
           success: true,
           result: {
@@ -125,14 +126,14 @@ describe("listScriptsWithBindings and BINDING_CACHE", () => {
           },
         });
       }
-      if (url.includes("/deployments")) {
+      if (pathname.includes("/deployments")) {
         deploymentCalls++;
         return jsonRes({
           success: true,
           result: { deployments: [{ versions: [{ version_id: "ver-other", percentage: 100 }] }] },
         });
       }
-      if (url.includes("/versions/ver-other")) {
+      if (pathname.includes("/versions/ver-other")) {
         return jsonRes({ success: true, result: { resources: { bindings: [] } } });
       }
       return jsonRes({ success: false, errors: [{ message: `Unexpected URL: ${url}` }] }, 404);
@@ -175,8 +176,9 @@ describe("collectAccountUsage soft-skip resilience", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const pathname = new URL(url).pathname;
 
-      if (url.endsWith("/graphql")) {
+      if (pathname.endsWith("/graphql")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
         const q = body.query ?? "";
         if (q.includes("workersInvocationsAdaptive")) {
@@ -209,34 +211,34 @@ describe("collectAccountUsage soft-skip resilience", () => {
         // Other optional addon GraphQL queries return empty account data cleanly
         return jsonRes({ data: { viewer: { accounts: [{}] } } });
       }
-      if (url.endsWith("/workers/scripts")) {
+      if (pathname.endsWith("/workers/scripts")) {
         return jsonRes({ success: true, result: [{ id: "api-worker", etag: "e1", has_modules: true }] });
       }
-      if (url.includes("/deployments")) {
+      if (pathname.includes("/deployments")) {
         return jsonRes({ success: true, result: { deployments: [{ versions: [] }] } });
       }
-      if (url.endsWith("/d1/database")) {
+      if (pathname.endsWith("/d1/database")) {
         return jsonRes({ success: true, result: [{ uuid: "db-1", name: "app-db" }] });
       }
-      if (url.endsWith("/storage/kv/namespaces")) {
+      if (pathname.endsWith("/storage/kv/namespaces")) {
         return jsonRes({ success: true, result: [{ id: "aaaa1111bbbb2222cccc3333dddd4444", title: "cache-kv" }] });
       }
-      if (url.endsWith("/workers/durable_objects/namespaces")) {
+      if (pathname.endsWith("/workers/durable_objects/namespaces")) {
         return jsonRes({
           success: true,
           result: [{ id: "do-ns-1", name: "ROOM", script: "do-owner", class: "Room", use_sqlite: true }],
         });
       }
-      if (url.includes("/billing/spend-policies")) {
+      if (pathname.includes("/billing/spend-policies")) {
         return jsonRes({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, 403);
       }
-      if (url.includes("/workers/observability/usage")) {
+      if (pathname.includes("/workers/observability/usage")) {
         return jsonRes({
           success: true,
           result: { ingestedBytes: 2_000_000_000, services: [{ service: "api-worker", bytes: 2_000_000_000 }] },
         });
       }
-      if (url.endsWith("/queues") || url.endsWith("/workflows") || url.endsWith("/vectorize/v2/indexes")) {
+      if (pathname.endsWith("/queues") || pathname.endsWith("/workflows") || pathname.endsWith("/vectorize/v2/indexes")) {
         return jsonRes({ success: true, result: [] });
       }
       return jsonRes({ success: true, result: [] });
@@ -265,5 +267,125 @@ describe("collectAccountUsage soft-skip resilience", () => {
     expect(policies.status).toBe("available");
     expect(policies.policies).toHaveLength(1);
     expect(policies.policies[0]?.limitUsd).toBe(0.95);
+  });
+
+  it("C3: does NOT poison BINDING_CACHE with empty bindings when fetchLiveBindings fails transiently", async () => {
+    const testEnv = makeTestEnv();
+    const config = validateConfig(testEnv);
+    let attempt = 0;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/workers/scripts")) {
+        return jsonRes({ success: true, result: [{ id: "flaky-bind", etag: "etag-stable", has_modules: true }] });
+      }
+      if (url.includes("/deployments")) {
+        attempt++;
+        if (attempt === 1) return jsonRes({ success: false, errors: [{ message: "502" }] }, 502);
+        return jsonRes({ success: true, result: { deployments: [{ versions: [{ version_id: "v1", percentage: 100 }] }] } });
+      }
+      if (url.includes("/versions/v1")) {
+        return jsonRes({ success: true, result: { resources: { bindings: [{ type: "d1", id: "db-real" }] } } });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const first = await listScriptsWithBindings(testEnv, config);
+    expect(first.scripts[0]?.bindings.d1).toEqual([]);
+
+    // Second call with SAME etag must retry and recover the real D1 binding (not serve poisoned cache!)
+    const second = await listScriptsWithBindings(testEnv, config);
+    expect(second.scripts[0]?.bindings.d1).toEqual(["db-real"]);
+  });
+
+  it("C2 & I5 & I9: preserves multi-namespace DO storage separately, paginates /workflows, and sums observability per-service bytes", async () => {
+    const testEnv = makeTestEnv();
+    const config = validateConfig(testEnv);
+    const period = getBillingPeriod(new Date("2026-12-16T00:00:00Z"), 1);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/graphql")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        if (body.query?.includes("workersInvocationsAdaptive")) {
+          return jsonRes({
+            data: {
+              viewer: {
+                accounts: [
+                  {
+                    workers: [],
+                    pages: [],
+                    d1Ops: [],
+                    d1Storage: [],
+                    kvOps: [],
+                    kvStorage: [],
+                    doInvocations: [],
+                    doPeriodic: [],
+                    doStorage: [
+                      // Two separate DO namespaces owned by SAME script, hyphenated UUIDs!
+                      { dimensions: { date: "2026-12-16", namespaceId: "11111111-1111-1111-1111-111111111111" }, max: { storedBytes: 4e9 } },
+                      { dimensions: { date: "2026-12-16", namespaceId: "22222222-2222-2222-2222-222222222222" }, max: { storedBytes: 4e9 } },
+                    ],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return jsonRes({ data: { viewer: { accounts: [{}] } } });
+      }
+      if (url.endsWith("/workers/scripts")) {
+        return jsonRes({
+          success: true,
+          result: [
+            { id: "multi-do", etag: "e-do", has_modules: true, migration_tag: "v1" },
+            { id: "wf-page2-owner", etag: "e-wf", has_modules: true },
+          ],
+        });
+      }
+      if (url.includes("/workers/durable_objects/namespaces")) {
+        return jsonRes({
+          success: true,
+          result: [
+            { id: "11111111111111111111111111111111", name: "ROOM", script: "multi-do", class: "RoomDO", use_sqlite: true },
+            { id: "22222222222222222222222222222222", name: "SESS", script: "multi-do", class: "SessionDO", use_sqlite: true },
+          ],
+        });
+      }
+      if (url.includes("/workflows")) {
+        if (url.includes("page=2")) {
+          return jsonRes({
+            success: true,
+            result: [{ name: "wf2", script_name: "wf-page2-owner" }],
+            result_info: { page: 2, total_pages: 2 },
+          });
+        }
+        return jsonRes({
+          success: true,
+          result: [{ name: "wf1", script_name: "other" }],
+          result_info: { page: 1, total_pages: 2 },
+        });
+      }
+      if (url.includes("/workers/observability/usage")) {
+        // Omitting top-level ingestedBytes, providing per-service array only
+        return jsonRes({
+          success: true,
+          result: { services: [{ service: "multi-do", bytes: 60e9 }] },
+        });
+      }
+      if (url.includes("/deployments")) {
+        return jsonRes({ success: true, result: { deployments: [{ versions: [] }] } });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+
+    const collected = await collectAccountUsage(testEnv, config, period);
+    // Both DO namespaces kept distinct (not collapsed to single key!)
+    expect(collected.raw.doSqliteDailyStorage.size).toBe(2);
+    // Page 2 workflow owner detected!
+    expect(collected.scripts.find((s) => s.name === "wf-page2-owner")?.ownsWorkflows).toBe(true);
+    // Observability fallback summed per-service bytes (60 GB)
+    expect(collected.raw.observabilityIngestedGB).toBeCloseTo(60, 6);
   });
 });

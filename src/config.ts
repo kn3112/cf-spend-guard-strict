@@ -32,7 +32,7 @@ export interface BillingPeriod {
 }
 
 const ACCOUNT_ID_REGEX = /^[a-f0-9]{32}$/i;
-const SCRIPT_NAME_REGEX = /^[a-z0-9_][a-z0-9_-]*$/;
+const SCRIPT_NAME_REGEX = /^[a-z0-9_][a-z0-9_-]{0,62}$/;
 
 function parseRequiredNumber(raw: string | undefined, name: string): number {
   if (raw === undefined || raw.trim() === "") {

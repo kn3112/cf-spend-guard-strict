@@ -196,8 +196,10 @@ async function handleProtectedApi(request: Request, url: URL, env: Env): Promise
     if (request.method !== "POST") return methodNotAllowed(["POST"]);
     const parsed = await readJsonBody<{ dryRun?: unknown }>(request);
     if (!parsed.ok) return jsonResponse({ error: parsed.error }, 400);
-    const dryRunOverride =
-      typeof parsed.data.dryRun === "boolean" ? parsed.data.dryRun : undefined;
+    if (parsed.data.dryRun !== undefined && typeof parsed.data.dryRun !== "boolean") {
+      return jsonResponse({ error: "dryRun must be a boolean (true or false)" }, 400);
+    }
+    const dryRunOverride = parsed.data.dryRun;
     const snapshot = await evaluateSpendGuard(env, {
       actor: "api",
       readOnly: false,
@@ -340,10 +342,11 @@ async function handleProtectedApi(request: Request, url: URL, env: Env): Promise
 
     const results = await restoreMany(env, names, { target });
 
-    // Check whether overage is still >= effectiveSoftKill without exemption
+    // Check whether current cycle's overage is still >= effectiveSoftKill without exemption
+    const currentPeriodKey = getBillingPeriod(new Date(), config.billingDay).periodKey;
     const [snapshot, periodOverride] = await Promise.all([
       getLastSnapshot(env.GUARD_KV),
-      getCycleOverride(env.GUARD_KV, getBillingPeriod(new Date(), config.billingDay).periodKey),
+      getCycleOverride(env.GUARD_KV, currentPeriodKey),
     ]);
     const extraUsd = Math.max(0, periodOverride?.extraOverageUsd ?? 0);
     const exemptSet = new Set(periodOverride?.exemptScripts ?? []);
@@ -354,6 +357,7 @@ async function handleProtectedApi(request: Request, url: URL, env: Env): Promise
     let warningDetail: string | undefined;
     if (
       snapshot &&
+      snapshot.period.periodKey === currentPeriodKey &&
       snapshot.budget.totalOverageUsd >= effectiveSoftKill &&
       restoredNames.some((n) => !exemptSet.has(n))
     ) {

@@ -355,3 +355,54 @@ describe("restoreScript, restoreMany, and forgetScript", () => {
     expect(await getKilledRecord(testEnv.GUARD_KV, "expired-app")).toBeNull();
   });
 });
+
+describe("review regression guards (fail-closed inspection & drift dedup)", () => {
+  it("C1: fails closed when GET /versions/:id errors (never assumes non-stub or non-DO)", async () => {
+    const testEnv = makeTestEnv();
+    const config = validateConfig(testEnv);
+    let uploadCalled = false;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url.endsWith("/deployments")) {
+        return jsonRes({
+          success: true,
+          result: { deployments: [{ versions: [{ version_id: "ver-x", percentage: 100 }] }] },
+        });
+      }
+      if (method === "GET" && url.endsWith("/versions/ver-x")) {
+        return jsonRes({ success: false, errors: [{ message: "transient 502" }] }, 502);
+      }
+      if (method === "POST") uploadCalled = true;
+      return jsonRes({ success: false, errors: [{ message: "must not upload/deploy" }] }, 500);
+    });
+
+    const res = await killScript(testEnv, config, "sensitive-worker", "test", {
+      scriptInfo: makeScriptInfo("sensitive-worker"),
+    });
+    expect(res.action).toBe("error");
+    expect(uploadCalled).toBe(false);
+    expect(await getKilledRecord(testEnv.GUARD_KV, "sensitive-worker")).toBeNull();
+  });
+
+  it("C4/I5: fails closed inside killScript without throwing when DO namespaces check fails", async () => {
+    const testEnv = makeTestEnv();
+    const config = validateConfig(testEnv);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/workers/durable_objects/namespaces")) {
+        return jsonRes({ success: false, errors: [{ message: "DO API 500" }] }, 500);
+      }
+      if (url.endsWith("/workers/scripts")) {
+        return jsonRes({ success: true, result: [{ id: "mystery-worker", has_modules: true }] });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+
+    const res = await killScript(testEnv, config, "mystery-worker", "manual");
+    expect(res.action).toBe("error");
+    expect(res.detail).toMatch(/unstubbable|durable_objects|500/i);
+  });
+});

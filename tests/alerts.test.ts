@@ -89,4 +89,21 @@ describe("alerts deduplication, truncation, and secret hygiene", () => {
       expect(call.join(" ")).not.toContain("SUPER_SECRET_BOT_TOKEN_VALUE");
     }
   });
+
+  it("redacts ALERT_WEBHOOK URL secrets when webhook fetch throws", async () => {
+    const testEnv = makeAlertEnv({
+      ALERT_WEBHOOK: "https://discord.example.test/api/webhooks/12345/SUPER_SECRET_HOOK_TOKEN",
+      TG_BOT_TOKEN: "",
+      TG_CHAT_ID: "",
+    });
+    const consoleErrSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockRejectedValueOnce(
+      new Error("connect failed to https://discord.example.test/api/webhooks/12345/SUPER_SECRET_HOOK_TOKEN"),
+    );
+
+    await sendAlert(testEnv, "warn", "sig-webhook-err", "test");
+    for (const call of consoleErrSpy.mock.calls) {
+      expect(call.join(" ")).not.toContain("SUPER_SECRET_HOOK_TOKEN");
+    }
+  });
 });

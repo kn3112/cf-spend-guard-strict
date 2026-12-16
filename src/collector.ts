@@ -1,6 +1,7 @@
 import {
   CloudflareApiError,
   cfFetch,
+  cfFetchAllPages,
   getNativeSpendPolicies,
   graphql,
   listScriptsWithBindings,
@@ -51,11 +52,22 @@ const CORE_GRAPHQL_QUERY = `query(
       }
       doPeriodic: durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
         dimensions { scriptName }
-        sum { activeTime }
+        sum { activeTime rowsRead rowsWritten }
       }
       doStorage: durableObjectsStorageGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
         dimensions { date namespaceId }
         max { storedBytes }
+      }
+    }
+  }
+}`;
+
+const DO_LEGACY_OPS_GRAPHQL_QUERY = `query($acc: string!, $startTs: Time!, $endTs: Time!) {
+  viewer {
+    accounts(filter: { accountTag: $acc }) {
+      doLegacy: durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
+        dimensions { scriptName }
+        sum { storageReadUnits storageWriteUnits storageDeletes }
       }
     }
   }
@@ -200,11 +212,18 @@ interface CoreAccountGraphQL extends Record<string, unknown> {
   }>;
   doPeriodic?: Array<{
     dimensions?: { scriptName?: string };
-    sum?: { activeTime?: number };
+    sum?: { activeTime?: number; rowsRead?: number; rowsWritten?: number };
   }>;
   doStorage?: Array<{
     dimensions?: { date?: string; namespaceId?: string; scriptName?: string };
     max?: { storedBytes?: number };
+  }>;
+}
+
+interface DoLegacyOpsGraphQL extends Record<string, unknown> {
+  doLegacy?: Array<{
+    dimensions?: { scriptName?: string };
+    sum?: { storageReadUnits?: number; storageWriteUnits?: number; storageDeletes?: number };
   }>;
 }
 
@@ -340,6 +359,7 @@ export async function collectAccountUsage(
 
   const [
     coreRes,
+    doLegacyRes,
     scriptsDiscovery,
     d1ListRes,
     kvListRes,
@@ -354,9 +374,13 @@ export async function collectAccountUsage(
     nativeSpendPolicies,
   ] = await Promise.all([
     graphql<CoreAccountGraphQL>(env, CORE_GRAPHQL_QUERY, vars),
+    graphql<DoLegacyOpsGraphQL>(env, DO_LEGACY_OPS_GRAPHQL_QUERY, vars).then(
+      (data) => ({ ok: true as const, data }),
+      () => ({ ok: false as const, data: null }),
+    ),
     listScriptsWithBindings(env, config),
-    cfFetch<CfD1Database[]>(env, "/d1/database").catch(() => [] as CfD1Database[]),
-    cfFetch<CfKvNamespace[]>(env, "/storage/kv/namespaces").catch(() => [] as CfKvNamespace[]),
+    cfFetchAllPages<CfD1Database>(env, "/d1/database").catch(() => [] as CfD1Database[]),
+    cfFetchAllPages<CfKvNamespace>(env, "/storage/kv/namespaces").catch(() => [] as CfKvNamespace[]),
     graphql<R2AccountGraphQL>(env, R2_GRAPHQL_QUERY, vars).then(
       (data) => ({ ok: true as const, data }),
       (err: unknown) => ({ ok: false as const, err }),
@@ -373,7 +397,7 @@ export async function collectAccountUsage(
       (data) => ({ ok: true as const, data }),
       (err: unknown) => ({ ok: false as const, err }),
     ),
-    cfFetch<CfVectorizeIndex[]>(env, "/vectorize/v2/indexes").catch(() => [] as CfVectorizeIndex[]),
+    cfFetchAllPages<CfVectorizeIndex>(env, "/vectorize/v2/indexes").catch(() => [] as CfVectorizeIndex[]),
     graphql<AiAccountGraphQL>(env, AI_GRAPHQL_QUERY, vars).then(
       (data) => ({ ok: true as const, data }),
       (err: unknown) => ({ ok: false as const, err }),
@@ -392,7 +416,7 @@ export async function collectAccountUsage(
     getNativeSpendPolicies(env),
   ]);
 
-  // Inventory name maps (normalized for KV!)
+  // Inventory name maps (normalized for KV and DO namespaces!)
   for (const db of Array.isArray(d1ListRes) ? d1ListRes : []) {
     if (db.uuid) raw.d1Names.set(db.uuid, db.name || db.uuid);
   }
@@ -402,9 +426,12 @@ export async function collectAccountUsage(
 
   const doNsById = new Map<string, CfDoNamespace>();
   for (const ns of scriptsDiscovery.doNamespaces) {
-    doNsById.set(ns.id, ns);
-    if (ns.script) {
-      raw.doNames.set(ns.script, ns.class ? `${ns.script} (${ns.class})` : ns.script);
+    const normNsId = normalizeId(ns.id);
+    doNsById.set(normNsId, ns);
+    const label = ns.script && ns.class ? `${ns.script} (${ns.class})` : (ns.name ?? ns.script ?? ns.id);
+    raw.doNames.set(normNsId, label);
+    if (ns.script && !raw.doNames.has(ns.script)) {
+      raw.doNames.set(ns.script, label);
     }
   }
 
@@ -512,19 +539,38 @@ export async function collectAccountUsage(
     if (!scriptName) continue;
     const entry = ensureDo(scriptName);
     entry.activeTimeUs += row.sum?.activeTime ?? 0;
+    // Prefer periodic SQLite row counters if invocations did not report them
+    if ((row.sum?.rowsRead ?? 0) > 0 && entry.sqliteRowsRead === 0) {
+      entry.sqliteRowsRead += row.sum?.rowsRead ?? 0;
+    }
+    if ((row.sum?.rowsWritten ?? 0) > 0 && entry.sqliteRowsWritten === 0) {
+      entry.sqliteRowsWritten += row.sum?.rowsWritten ?? 0;
+    }
   }
+  if (doLegacyRes.ok && doLegacyRes.data?.doLegacy) {
+    for (const row of doLegacyRes.data.doLegacy) {
+      const scriptName = row.dimensions?.scriptName;
+      if (!scriptName) continue;
+      const entry = ensureDo(scriptName);
+      entry.legacyReads += row.sum?.storageReadUnits ?? 0;
+      entry.legacyWrites += row.sum?.storageWriteUnits ?? 0;
+      entry.legacyDeletes += row.sum?.storageDeletes ?? 0;
+    }
+  }
+  // Key DO storage by normalized namespaceId (never collapse multi-namespace Workers!)
   for (const row of coreRes.doStorage ?? []) {
     const date = row.dimensions?.date;
     if (!date) continue;
-    const nsId = row.dimensions?.namespaceId;
-    const ns = nsId ? doNsById.get(nsId) : undefined;
-    const key = ns?.script ?? row.dimensions?.scriptName ?? nsId;
-    if (!key) continue;
+    const rawNsId = row.dimensions?.namespaceId;
+    const normNsId = rawNsId ? normalizeId(rawNsId) : undefined;
+    const ns = normNsId ? doNsById.get(normNsId) : undefined;
+    const storageKey = normNsId ?? row.dimensions?.scriptName;
+    if (!storageKey) continue;
     const bytes = row.max?.storedBytes ?? 0;
     const targetMap = ns?.use_sqlite === false ? raw.doLegacyDailyStorage : raw.doSqliteDailyStorage;
-    const list = targetMap.get(key) ?? [];
+    const list = targetMap.get(storageKey) ?? [];
     list.push({ date, bytes });
-    targetMap.set(key, list);
+    targetMap.set(storageKey, list);
   }
 
   // Optional: R2
@@ -637,24 +683,29 @@ export async function collectAccountUsage(
   // Optional: Workers Observability usage
   if (obsRes.ok && obsRes.data) {
     const payload = obsRes.data;
-    const totalBytes = payload.ingestedBytes ?? payload.totalBytes ?? payload.bytes ?? 0;
-    raw.observabilityIngestedGB =
-      typeof payload.ingestedGB === "number" ? payload.ingestedGB : totalBytes / 1_000_000_000;
+    let serviceBytesSum = 0;
     if (Array.isArray(payload.services)) {
       for (const item of payload.services) {
         const svc = item.service ?? item.name;
         const b = item.bytes ?? item.ingestedBytes ?? 0;
         if (svc && b > 0) {
+          serviceBytesSum += b;
           raw.observabilityByService.set(svc, (raw.observabilityByService.get(svc) ?? 0) + b);
         }
       }
     } else if (payload.byService && typeof payload.byService === "object") {
       for (const [svc, b] of Object.entries(payload.byService)) {
         if (typeof b === "number" && b > 0) {
+          serviceBytesSum += b;
           raw.observabilityByService.set(svc, (raw.observabilityByService.get(svc) ?? 0) + b);
         }
       }
     }
+    const topBytes = payload.ingestedBytes ?? payload.totalBytes ?? payload.bytes;
+    raw.observabilityIngestedGB =
+      typeof payload.ingestedGB === "number"
+        ? payload.ingestedGB
+        : (topBytes ?? serviceBytesSum) / 1_000_000_000;
   } else if (!obsRes.ok) {
     classifySoftSkip(
       raw,

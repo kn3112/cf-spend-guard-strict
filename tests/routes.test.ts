@@ -232,6 +232,26 @@ describe("strict routing, read-only GETs, validation, and operational endpoints"
       testEnv,
     );
     expect(wrongMethod.status).toBe(405);
+
+    const badDryRun = await runFetch(
+      new Request("https://guard.example.com/api/check", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ dryRun: "true" }),
+      }),
+      testEnv,
+    );
+    expect(badDryRun.status).toBe(400);
+
+    const oversizedName = await runFetch(
+      new Request("https://guard.example.com/api/kill", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ script: "a".repeat(64) }),
+      }),
+      testEnv,
+    );
+    expect(oversizedName.status).toBe(400);
   });
 
   it("POST /api/restore warns overage_still_above_threshold when overage >= effectiveSoftKill and script not exempt", async () => {

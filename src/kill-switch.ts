@@ -1,7 +1,8 @@
 import {
-  cfFetch,
-  mapWithConcurrency,
   BINDING_FETCH_CONCURRENCY,
+  cfFetch,
+  cfFetchAllPages,
+  mapWithConcurrency,
   type CfDoNamespace,
   type CfScriptSummary,
   type CfWorkflowSummary,
@@ -59,8 +60,24 @@ interface LiveDeploymentInspection {
   versions: VersionAllocation[];
   isStub: boolean;
   ownsLocalDurableObject: boolean;
+  ownsLocalWorkflow: boolean;
 }
 
+function versionsEqual(
+  a: readonly VersionAllocation[] | undefined,
+  b: readonly VersionAllocation[] | undefined,
+): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i]?.version_id !== b[i]?.version_id || a[i]?.percentage !== b[i]?.percentage) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Fail-closed: never swallow version-detail fetch errors so we never misclassify
+// an orphan stub as original code or fail to detect a local DO/Workflow owner.
 async function inspectLiveDeployment(
   env: Env,
   scriptName: string,
@@ -72,7 +89,12 @@ async function inspectLiveDeployment(
     (v): v is VersionAllocation => Boolean(v && v.version_id),
   );
   if (versions.length === 0) {
-    return { versions: [], isStub: false, ownsLocalDurableObject: false };
+    return {
+      versions: [],
+      isStub: false,
+      ownsLocalDurableObject: false,
+      ownsLocalWorkflow: false,
+    };
   }
 
   if (
@@ -80,7 +102,12 @@ async function inspectLiveDeployment(
     versions.length === 1 &&
     versions[0]?.version_id === knownStubVersionId
   ) {
-    return { versions, isStub: true, ownsLocalDurableObject: false };
+    return {
+      versions,
+      isStub: true,
+      ownsLocalDurableObject: false,
+      ownsLocalWorkflow: false,
+    };
   }
 
   const versionDetails = await Promise.all(
@@ -88,7 +115,7 @@ async function inspectLiveDeployment(
       cfFetch<VersionEnvelope>(
         env,
         `/workers/scripts/${encoded}/versions/${encodeURIComponent(v.version_id)}`,
-      ).catch(() => null),
+      ),
     ),
   );
 
@@ -98,11 +125,19 @@ async function inspectLiveDeployment(
 
   const ownsLocalDurableObject = versionDetails.some((detail) =>
     (detail?.resources?.bindings ?? []).some(
-      (b) => b.type === "durable_object_namespace" && (!b.script_name || b.script_name === scriptName),
+      (b) =>
+        b.type === "durable_object_namespace" &&
+        (!b.script_name || b.script_name === scriptName),
     ),
   );
 
-  return { versions, isStub, ownsLocalDurableObject };
+  const ownsLocalWorkflow = versionDetails.some((detail) =>
+    (detail?.resources?.bindings ?? []).some(
+      (b) => b.type === "workflow" && (!b.script_name || b.script_name === scriptName),
+    ),
+  );
+
+  return { versions, isStub, ownsLocalDurableObject, ownsLocalWorkflow };
 }
 
 async function resolveUnstubbableReason(
@@ -118,33 +153,48 @@ async function resolveUnstubbableReason(
     return scriptInfo.unstubbableReason;
   }
 
-  // Fallback inspection when killScript is invoked directly (e.g. POST /api/kill)
+  // Fallback inspection when killScript is invoked directly (e.g. POST /api/kill).
+  // Fail closed if /workers/scripts or /workers/durable_objects/namespaces errors!
   const [scriptsRes, doRes, wfRes] = await Promise.allSettled([
     cfFetch<CfScriptSummary[]>(env, "/workers/scripts"),
-    cfFetch<CfDoNamespace[]>(env, "/workers/durable_objects/namespaces"),
-    cfFetch<CfWorkflowSummary[]>(env, "/workflows"),
+    cfFetchAllPages<CfDoNamespace>(env, "/workers/durable_objects/namespaces"),
+    cfFetchAllPages<CfWorkflowSummary>(env, "/workflows"),
   ]);
 
-  if (scriptsRes.status === "fulfilled" && Array.isArray(scriptsRes.value)) {
-    const found = scriptsRes.value.find((s) => s.id === scriptName);
-    if (found) {
-      if (found.migration_tag) {
-        return "Defines Durable Object classes (migration_tag present; cannot stub)";
-      }
-      if (found.has_modules === false) {
-        return "Legacy Service Worker syntax (has_modules=false; cannot stub)";
-      }
+  if (scriptsRes.status === "rejected") {
+    throw new Error(
+      `Failed to verify script metadata before stubbing: ${scriptsRes.reason instanceof Error ? scriptsRes.reason.message : String(scriptsRes.reason)}`,
+    );
+  }
+  if (doRes.status === "rejected") {
+    throw new Error(
+      `Failed to verify Durable Objects namespaces before stubbing (fail-closed): ${doRes.reason instanceof Error ? doRes.reason.message : String(doRes.reason)}`,
+    );
+  }
+
+  const found = (Array.isArray(scriptsRes.value) ? scriptsRes.value : []).find(
+    (s) => s.id === scriptName,
+  );
+  if (found) {
+    if (found.migration_tag) {
+      return "Defines Durable Object classes (migration_tag present; cannot stub)";
+    }
+    if (found.has_modules === false) {
+      return "Legacy Service Worker syntax (has_modules=false; cannot stub)";
     }
   }
-  if (doRes.status === "fulfilled" && Array.isArray(doRes.value)) {
-    if (doRes.value.some((ns) => ns.script === scriptName)) {
-      return "Defines Durable Object classes (found in DO namespaces; cannot stub)";
-    }
+  if (
+    Array.isArray(doRes.value) &&
+    doRes.value.some((ns) => ns.script === scriptName)
+  ) {
+    return "Defines Durable Object classes (found in DO namespaces; cannot stub)";
   }
-  if (wfRes.status === "fulfilled" && Array.isArray(wfRes.value)) {
-    if (wfRes.value.some((wf) => wf.script_name === scriptName)) {
-      return "Defines Cloudflare Workflows (cannot stub safely)";
-    }
+  if (
+    wfRes.status === "fulfilled" &&
+    Array.isArray(wfRes.value) &&
+    wfRes.value.some((wf) => wf.script_name === scriptName)
+  ) {
+    return "Defines Cloudflare Workflows (cannot stub safely)";
   }
   return null;
 }
@@ -218,12 +268,23 @@ export async function killScript(
     throw new Error(`Invalid Worker script name: "${scriptName}"`);
   }
 
-  const unstubbableReason = await resolveUnstubbableReason(
-    env,
-    config,
-    scriptName,
-    options.scriptInfo,
-  );
+  let unstubbableReason: string | null;
+  try {
+    unstubbableReason = await resolveUnstubbableReason(
+      env,
+      config,
+      scriptName,
+      options.scriptInfo,
+    );
+  } catch (err) {
+    return {
+      script: scriptName,
+      action: "error",
+      reason,
+      detail: err instanceof Error ? err.message : String(err),
+    };
+  }
+
   if (unstubbableReason) {
     return {
       script: scriptName,
@@ -234,7 +295,17 @@ export async function killScript(
   }
 
   const saved = await getKilledRecord(env.GUARD_KV, scriptName);
-  const live = await inspectLiveDeployment(env, scriptName, saved?.stubVersionId);
+  let live: LiveDeploymentInspection;
+  try {
+    live = await inspectLiveDeployment(env, scriptName, saved?.stubVersionId);
+  } catch (err) {
+    return {
+      script: scriptName,
+      action: "error",
+      reason,
+      detail: `live deployment inspection failed (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 
   if (live.ownsLocalDurableObject) {
     return {
@@ -242,6 +313,15 @@ export async function killScript(
       action: "unstubbable",
       reason,
       detail: "Live deployment defines local Durable Object binding (cannot stub)",
+    };
+  }
+
+  if (live.ownsLocalWorkflow) {
+    return {
+      script: scriptName,
+      action: "unstubbable",
+      reason,
+      detail: "Live deployment defines local Cloudflare Workflow binding (cannot stub)",
     };
   }
 
@@ -270,6 +350,7 @@ export async function killScript(
     const finalized: KilledRecord = {
       ...saved,
       status: "killed",
+      ciRedeployedLive: false,
       updatedAt: new Date().toISOString(),
       lastError: undefined,
     };
@@ -317,6 +398,7 @@ export async function killScript(
     stubVersionId,
     redeployedVersion,
     redeployedAt,
+    ciRedeployedLive: false,
     killedAt: saved?.killedAt ?? nowIso,
     updatedAt: nowIso,
     reason,
@@ -351,6 +433,7 @@ export async function killScript(
   const killedRecord: KilledRecord = {
     ...pendingRecord,
     status: "killed",
+    ciRedeployedLive: false,
     updatedAt: new Date().toISOString(),
   };
   await saveKilledRecord(env.GUARD_KV, scriptName, killedRecord);
@@ -466,12 +549,15 @@ export interface RedeployDrift {
   script: string;
   record: KilledRecord;
   liveVersions: VersionAllocation[];
+  isNewDrift: boolean;
 }
 
 export async function detectRedeployedDrifts(
   env: Env,
   killedMap: Map<string, KilledRecord>,
+  options: { persist?: boolean } = {},
 ): Promise<RedeployDrift[]> {
+  const persist = options.persist ?? true;
   const entries = [...killedMap.entries()].filter(([, rec]) => rec.status === "killed");
   if (entries.length === 0) return [];
 
@@ -484,16 +570,23 @@ export async function detectRedeployedDrifts(
         if (live.isStub || live.versions.length === 0) {
           return null;
         }
+        const isNewDrift =
+          !record.ciRedeployedLive || !versionsEqual(record.redeployedVersion, live.versions);
         const nowIso = new Date().toISOString();
-        const updated: KilledRecord = {
-          ...record,
-          redeployedVersion: live.versions,
-          redeployedAt: nowIso,
-          updatedAt: nowIso,
-        };
-        await saveKilledRecord(env.GUARD_KV, script, updated);
-        killedMap.set(script, updated);
-        return { script, record: updated, liveVersions: live.versions };
+        const updated: KilledRecord = isNewDrift
+          ? {
+              ...record,
+              redeployedVersion: live.versions,
+              redeployedAt: nowIso,
+              ciRedeployedLive: true,
+              updatedAt: nowIso,
+            }
+          : record;
+        if (persist && isNewDrift) {
+          await saveKilledRecord(env.GUARD_KV, script, updated);
+          killedMap.set(script, updated);
+        }
+        return { script, record: updated, liveVersions: live.versions, isNewDrift };
       } catch (err) {
         console.error(
           JSON.stringify({
