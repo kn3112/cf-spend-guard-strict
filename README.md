@@ -1,64 +1,170 @@
 # cf-spend-guard
 
-A spending kill switch for Cloudflare Workers + D1. No change to your app code.
+An **all-in-one Account-Wide Cloudflare Spend Guard ($6/cycle cap)** and **Web Usage Dashboard** running as a single TypeScript Cloudflare Worker with zero changes required in your application Workers.
 
-Cloudflare has no hard spending cap. Billing budget alerts and usage alerts only send an email. One unindexed D1 query hit by crawlers can read hundreds of billions of rows in a month (D1 bills $0.001 per million rows read past the included 25 billion).
+## Architecture
 
-`cf-spend-guard` is a cron Worker that checks usage every 5 minutes through the GraphQL Analytics API. When a D1 database or a Worker crosses its threshold, the guard replaces the Workers responsible with a stub that returns `503`, using the Workers Versions/Deployments API. The previous versions are saved in KV and can be put back in seconds.
+- **Single Worker (`cf-spend-guard`)** configured with [`wrangler.jsonc`](wrangler.jsonc):
+  - **Cron Trigger (`*/5 * * * *`)**: collects usage across 12 Cloudflare services via GraphQL Analytics + REST APIs, prices accrued overage in USD (Dec 2026 Workers Paid rates), and runs a 3-stage spend guard.
+  - **Static Web Usage Dashboard (`public/`)**: served through **Workers Static Assets** (free static requests, strict CSP with zero inline scripts/styles, `run_worker_first` only for `/api/*`, `/auth/*`, `/status`, `/kill`, `/restore`, `/check`).
+  - **State in Workers KV (`GUARD_KV`) — NO Durable Objects inside the guard**: ensures the Dashboard and kill-switch stay 100% reachable even if Cloudflare's Native Durable Objects Spend Policy triggers.
+  - **Observability**: Workers Logs (`head_sampling_rate: 1`) and Traces (`head_sampling_rate: 0.1`) enabled with structured JSON logging.
 
-## How it works
+## 3-Stage Unified USD Budget ($5 Base + $1 Overage Cap = $6.00)
 
-- Every 5 minutes the guard sums, since the start of the billing period, D1 rows read and written **per database** and requests **per Worker**.
-- A database over `MAX_D1_ROWS_READ` or `MAX_D1_ROWS_WRITTEN`: every Worker that binds it is stubbed. A Worker over `MAX_WORKER_REQUESTS`: that Worker is stubbed.
-- The stub answers HTTP with `503 Retry-After: 3600`, retries queue batches after 12 hours, and ignores cron triggers.
-- Before deploying the stub, the guard stores the live versions under `KILLED:<script>` in KV. Restoring redeploys exactly those versions, with their bindings and secrets.
-- Only Workers whose name matches `GUARD_SCOPE` (regex) are touched. Leave it empty to cover every Worker except the guard itself. `DRY_RUN = "true"` reports without stubbing.
-- Workers that define their own Durable Object classes are never stubbed (a stub without those classes cannot be deployed). They are reported in the alert instead.
+| Stage | Accrued Overage (Base) | Behavior |
+| --- | --- | --- |
+| **`ok`** | `< $0.50` | Saves `LAST_SNAPSHOT`, `DAILY:<YYYY-MM-DD>`, and `PREV_METRICS`. If a previously stubbed Worker is redeployed by CI while under limit, logs `ci_redeployed_under_limit` without re-killing. |
+| **`warn`** | `$0.50 – < $0.80` | Sends detailed deduplicated alert (total spend, service breakdown, top 5 resources). No stubbing yet. |
+| **`soft_kill`** | `$0.80 – < $0.95` | Stubs top actively spending Workers ranked by **active delta** vs. `PREV_METRICS` (covering >= 80% of stubbable active spend). **Never stubs idle Workers (`delta = 0`)** when static storage, Pages Functions, or unstubbable DOs cause overage. Immediately re-kills any stubbed Worker overwritten by CI. |
+| **`hard_kill`** | `>= $0.95` | Stubs **all** stubbable in-scope Workers (always excluding `SELF_SCRIPT_NAME` and `CYCLE_OVERRIDE.exemptScripts`). Re-kills any CI-redeployed Worker. Keeps the Dashboard alive. |
+
+### Service-to-Worker Attribution (Stage 2)
+
+| Service | Mapping & Guard Behavior |
+| --- | --- |
+| **Workers** | Direct by `scriptName` (`requests` pooled in 10M quota with Pages; CPU `cpuTimeUs / 1000` in ms). |
+| **D1 / KV / R2 / Vectorize** | Maps active operational delta to Workers bound to that resource via `BINDING_CACHE:<script>` (KV hyphenated UUIDs from `kvStorageAdaptiveGroups` are normalized to 32-char lowercase hex). |
+| **Durable Objects** | DO owner Workers are **unstubbable** (surfaced as prominent warnings), while **external caller Workers** holding `durable_object_namespace` bindings to that DO are stubbed early before the `$0.95` Native DO Spend Policy fires. |
+| **Observability** | Maps highest log-ingesting `service` to the matching Worker. |
+| **Workers AI** | Deducts `10,000` free neurons per UTC day before `$0.011 / 1k`; maps active delta to Workers with an `ai` binding and reports top `modelId`. |
+| **Queues** | Joins `queueID -> queue_name` via `GET /queues`. Prioritizes stubbing **producers** in Stage 2 and only falls back to consumers when no stubbable producer exists (or in Stage 3) to minimize message loss from `max_retries`. |
+| **Pages Functions / Workflows / Builds / Static Storage** | Marked **unstubbable** with explicit Dashboard and alert warnings. Pages Functions requests count toward the shared 10M quota, while `wallTime` is never added to Workers CPU billing (`cpuTimeP50` shown for reference only). |
 
 ## Setup
 
-1. Create a KV namespace and put its id in `wrangler.toml`:
-   ```bash
-   wrangler kv namespace create SPEND_GUARD
-   ```
-2. Set `CF_ACCOUNT_ID`, `BILLING_DAY` (from your Billing page, UTC), the `MAX_*` thresholds and `GUARD_SCOPE` in `wrangler.toml`.
-3. Create an API token (My Profile → API Tokens → Custom token) on that account with **Account Analytics: Read** and **Workers Scripts: Edit**.
-4. Deploy, then add secrets:
-   ```bash
-   wrangler deploy
-   wrangler secret put CF_API_TOKEN
-   # optional alerts
-   wrangler secret put TG_BOT_TOKEN
-   wrangler secret put TG_CHAT_ID
-   wrangler secret put ALERT_WEBHOOK
-   ```
-
-Several Cloudflare accounts? Use one `[env.<name>]` block per account with its own `account_id`, KV id and `CF_ACCOUNT_ID`, then `wrangler deploy --env <name>`.
-
-## Status, manual kill and restore
-
-Every HTTP request needs the header `x-guard-key: <CF_API_TOKEN>`; anything else gets `403`.
+### 1. Create KV Namespace & Configure `wrangler.jsonc`
 
 ```bash
-# usage per database / per Worker, actions taken, Workers currently stubbed
-curl https://<guard>.workers.dev -H "x-guard-key: $CF_API_TOKEN"
-
-# stub one Worker by hand (must match GUARD_SCOPE)
-curl -X POST "https://<guard>.workers.dev/kill?script=my-app-staging" -H "x-guard-key: $CF_API_TOKEN"
-
-# put one Worker back, or all stubbed Workers when ?script is omitted
-curl -X POST "https://<guard>.workers.dev/restore?script=my-app-staging" -H "x-guard-key: $CF_API_TOKEN"
+npx wrangler kv namespace create GUARD_KV
 ```
 
-Fix the cause (or raise the threshold) before restoring, otherwise the next run stubs the Worker again.
+Update `wrangler.jsonc`:
+- Set `kv_namespaces[0].id` to the created KV namespace ID.
+- Set `vars.CF_ACCOUNT_ID` to your 32-character hexadecimal Cloudflare Account ID.
+- Set `vars.BILLING_DAY` (`1–31`, UTC; automatically clamped to actual days in Feb/short months).
+- Configure `vars.GUARD_SCOPE`:
+  - Default `"-(staging|dev|beta)$"` only touches matching scripts.
+  - To guard **every** stubbable Worker in the account (except `SELF_SCRIPT_NAME`), set **both** `"GUARD_SCOPE": ""` **and** `"ALLOW_ALL_SCOPE": "true"`.
+- Optional: set `vars.R2_STANDARD_STORAGE_RATE` (`"0.015"` default; change to `"0.0185"` if your account uses the updated rate).
+- Start with `"DRY_RUN": "true"` for your first cycle, verify reports, then switch to `"false"`.
 
-## Limits
+### 2. Create Account API Token (`CF_API_TOKEN`)
 
-- Analytics data lags a few minutes and the period is computed in UTC, so numbers are estimates, not your invoice. Expect 5 to 10 minutes between crossing a threshold and the stub going live; set thresholds with that margin.
-- Deploying a new version of a stubbed Worker (for example from CI) replaces the stub. The next run stubs it again while the database is still over its threshold.
-- After a kill, the stub stays the *latest uploaded* version even once restored. `wrangler secret put` and dashboard setting edits build on the latest version, so on a restored Worker they would ship the stub. Redeploy the Worker from source (CI) after a restore before changing its secrets or settings.
-- Direct D1 access through the REST API is not covered.
-- Use it together with Cloudflare's own Billing budget and Usage based billing alerts.
+Create a scoped **Account API Token** in the Cloudflare Dashboard with the narrowest permissions needed:
+
+| Permission | Access | Required? | Purpose |
+| --- | --- | --- | --- |
+| **Account → Account Analytics** | Read | **Required** | GraphQL usage queries across Workers, Pages, D1, KV, DO, R2, Queues, Workflows, Vectorize, AI, Builds |
+| **Account → Workers Scripts** | Edit | **Required** | List scripts, inspect deployments/versions/bindings, upload stub version, deploy kill/restore |
+| **Account → D1** | Read | Recommended | Map D1 database UUIDs to friendly names in Dashboard & alerts |
+| **Account → Workers KV Storage** | Read | Recommended | Map KV namespace IDs to friendly titles |
+| **Account → Queues** | Read | Recommended | Join `queueID -> queue_name` and discover queue consumers |
+| **Account → Workflows** | Read | Recommended | Identify Workflow owner scripts so they are marked protected/unstubbable |
+| **Account → Vectorize** | Read | Optional | Read stored vector dimensions for Vectorize v2 |
+| **Account → Workers Observability** | Read | Optional | Fetch `/workers/observability/usage` log ingestion & per-service attribution |
+| **Account → Billing** | Read | Optional | Display live Native Spend Policies status on Dashboard |
+
+> Missing optional permissions soft-skip gracefully and appear as status badges on the Dashboard without breaking core Workers/D1/KV/DO protection.
+
+### 3. Deploy & Set Secrets
+
+`GUARD_API_KEY` is completely separate from `CF_API_TOKEN` (the guard **never** falls back to `CF_API_TOKEN`).
+
+```bash
+npx wrangler deploy
+
+# Required secrets
+npx wrangler secret put CF_API_TOKEN
+npx wrangler secret put GUARD_API_KEY
+
+# Optional alert channels
+npx wrangler secret put ALERT_WEBHOOK   # Discord / Slack webhook URL
+npx wrangler secret put TG_BOT_TOKEN    # Telegram bot token
+npx wrangler secret put TG_CHAT_ID      # Telegram chat or channel ID
+```
+
+### 4. Configure Cloudflare Native Spend Policies (Defense in Depth)
+
+Workers that define Durable Object classes cannot be replaced by an ES module stub (migrations would break). Pair this guard with Cloudflare's native platform spend policies:
+
+```bash
+# Hard backstop for Durable Objects at $0.95 overage
+cf billing spend-policies create --product durable_objects --limit 0.95
+
+# Secondary platform backstop for Workers at $1.50 overage
+cf billing spend-policies create --product workers --limit 1.50
+```
+
+## Mid-Cycle Recovery
+
+When a Worker is stubbed mid-cycle and you need to bring traffic back immediately:
+
+1. **Grant temporary headroom or exempt the fixed Worker** via the Dashboard **Temp Headroom** modal or `POST /api/budget-override`.
+   - Stored in `CYCLE_OVERRIDE:<YYYY-MM-DD>` (TTL 35 days).
+   - Shifts effective Warn / Soft-Kill / Hard-Kill thresholds by `+extraOverageUsd` for the **current billing cycle only** and **automatically resets to `$6.00`** on the next billing cycle without editing `wrangler.jsonc` or redeploying.
+2. **Restore** via the Dashboard **Restore…** modal or `POST /api/restore`:
+   - Choose `target: "redeployed"` if CI already pushed a fix while the Worker was stubbed (the guard preserves the original `previous` version and tracks `redeployedVersion`), or `target: "previous"` for the original pre-kill version.
+   - If overage is still `>= effectiveSoftKill` without headroom/exemption, the API returns `warning: "overage_still_above_threshold"`.
+
+## CLI & HTTP API Reference
+
+Authenticate using either a browser session cookie (`POST /auth/login`) or the header `x-guard-key: $GUARD_API_KEY`.
+
+```bash
+# Read-only status & overview (NEVER triggers kill or alerts)
+curl -H "x-guard-key: $GUARD_API_KEY" https://<guard>.workers.dev/status
+curl -H "x-guard-key: $GUARD_API_KEY" "https://<guard>.workers.dev/api/overview?refresh=1"
+curl -H "x-guard-key: $GUARD_API_KEY" https://<guard>.workers.dev/api/history
+
+# Run dry-run evaluation without stubbing
+curl -X POST https://<guard>.workers.dev/api/check \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"dryRun":true}'
+
+# Manual stub one Worker (must be in scope and stubbable)
+curl -X POST https://<guard>.workers.dev/api/kill \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"script":"my-app-staging","reason":"manual test"}'
+
+# Emergency kill-all (explicit confirmation required)
+curl -X POST https://<guard>.workers.dev/api/kill-all \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"confirm":"KILL_ALL","reason":"runaway spike"}'
+
+# Restore one or all Workers (target: "previous" | "redeployed")
+curl -X POST https://<guard>.workers.dev/api/restore \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"script":"my-app-staging","target":"previous"}'
+
+# Grant temporary mid-cycle headroom (+$2.00) and exempt a critical Worker
+curl -X POST https://<guard>.workers.dev/api/budget-override \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"extraOverageUsd":2.0,"exemptScripts":["billing-api"],"note":"Release day"}'
+
+# Clear stuck KILLED record (e.g. saved version expired past retention after CI redeploy)
+curl -X POST https://<guard>.workers.dev/api/forget \
+  -H "x-guard-key: $GUARD_API_KEY" -H "Content-Type: application/json" \
+  -d '{"script":"old-worker"}'
+```
+
+## Important Operational Caveats
+
+- **Queues `max_retries` & Dead Letter Queues (DLQ):** In Stage 2 (`soft_kill`), the guard prioritizes stubbing queue **producers** and leaves consumers running so queued messages drain cleanly. In Stage 3 (`hard_kill`), stubbed queue consumers call `batch.retryAll({ delaySeconds: 43200 })`. Configure a **DLQ** and adequate `max_retries` on critical queues so delayed retries during a Hard Kill never drop messages.
+- **Workers Version Retention (30 days / 100 versions):** Cloudflare retains a bounded history of uploaded versions (typically 30 days / 100 versions). If a Worker remains stubbed past version retention and `POST /api/restore` returns `404`, redeploy the Worker from source/CI and call `POST /api/forget` (or click **Forget** in the Dashboard) to clear the stuck `KILLED:<script>` KV record.
+- **Wrangler `[env.<name>]` Non-Inheritance:** Named Wrangler environments do **not** inherit top-level `vars` or `kv_namespaces`. Always copy every variable and KV binding into each `[env.<name>]` block. As a safety interlock, `validateConfig()` refuses an empty `GUARD_SCOPE` unless `ALLOW_ALL_SCOPE = "true"` is explicitly configured.
+- **Post-Restore Secret/Settings Edits:** Because the stub remains the *latest uploaded* version even after rolling deployment back to `previous`, run a normal CI/Wrangler deploy from source before running `wrangler secret put` or editing Worker settings in the Cloudflare Dashboard.
+- **Analytics Lag:** Cloudflare GraphQL analytics lag by several minutes and billing cycles are evaluated in UTC. Treat USD figures as operational estimates and pair with Cloudflare Billing Budget Alerts + Native Spend Policies.
+
+## Local Development & Verification
+
+```bash
+npm install
+npm run types             # Regenerate worker-configuration.d.ts from wrangler.jsonc
+npm run typecheck         # Strict TypeScript check
+npm test                  # Vitest suite inside real workerd runtime (@cloudflare/vitest-plugin)
+npx wrangler deploy --dry-run
+```
 
 ## License
 
