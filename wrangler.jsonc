@@ -1,0 +1,56 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cf-spend-guard",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-16",
+  "compatibility_flags": ["nodejs_compat"],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/auth/*", "/kill", "/restore", "/check", "/status"]
+  },
+  "kv_namespaces": [
+    {
+      "binding": "GUARD_KV",
+      "id": "REPLACE_WITH_KV_ID"
+    }
+  ],
+  // Note: Wrangler [env.<name>] blocks do NOT inherit top-level vars.
+  // Always duplicate all vars and kv_namespaces in every named environment.
+  "vars": {
+    "CF_ACCOUNT_ID": "REPLACE_WITH_ACCOUNT_ID",
+    "BILLING_DAY": "1",
+    "BASE_PLAN_USD": "5",
+    "TOTAL_BUDGET_USD": "6",
+    "WARN_OVERAGE_USD": "0.50",
+    "SOFT_KILL_OVERAGE_USD": "0.80",
+    "HARD_KILL_OVERAGE_USD": "0.95",
+    "R2_STANDARD_STORAGE_RATE": "0.015",
+    // Regex restricting which Workers the guard may stub.
+    // To cover all Workers in the account (except SELF_SCRIPT_NAME), set GUARD_SCOPE="" AND ALLOW_ALL_SCOPE="true".
+    "GUARD_SCOPE": "-(staging|dev|beta)$",
+    "ALLOW_ALL_SCOPE": "false",
+    "SELF_SCRIPT_NAME": "cf-spend-guard",
+    "DRY_RUN": "false"
+  }
+  // Secrets (configure via `wrangler secret put <NAME>`):
+  // - CF_API_TOKEN   (required: Account API Token for GraphQL Analytics + Workers Scripts/Versions/Deployments)
+  // - GUARD_API_KEY  (required: dedicated admin password/key for Dashboard login & x-guard-key CLI auth)
+  // - ALERT_WEBHOOK  (optional: Discord / Slack webhook URL)
+  // - TG_BOT_TOKEN   (optional: Telegram Bot token)
+  // - TG_CHAT_ID     (optional: Telegram chat/channel ID)
+}

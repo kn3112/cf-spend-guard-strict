@@ -1,5 +1,12 @@
 node_modules/
 .wrangler/
 .dev.vars
+.dev.vars*
+.env
+.env*
+dist/
 wrangler.local.toml
+wrangler.local.jsonc
+wrangler.local.json
 plans/
+.superpowers/
