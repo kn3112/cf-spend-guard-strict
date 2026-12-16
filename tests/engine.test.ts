@@ -1,0 +1,436 @@
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { env } from "cloudflare:workers";
+import { validateConfig } from "../src/config";
+import { createEmptyBindings } from "../src/cloudflare-api";
+import { createEmptyRawUsage, calculatePricing, type RawUsageData } from "../src/pricing";
+import {
+  determineStage,
+  selectSoftKillTargets,
+  evaluateSpendGuard,
+} from "../src/engine";
+import {
+  getAuditLog,
+  getKilledRecord,
+  saveCycleOverride,
+  saveKilledRecord,
+  savePrevMetrics,
+} from "../src/state";
+import type { PrevMetricsSnapshot, ScriptInfo } from "../src/types";
+
+function makeTestEnv(overrides: Partial<Env> = {}): Env {
+  return {
+    ...env,
+    CF_ACCOUNT_ID: "0123456789abcdef0123456789abcdef",
+    BILLING_DAY: "1",
+    BASE_PLAN_USD: "5",
+    TOTAL_BUDGET_USD: "6",
+    WARN_OVERAGE_USD: "0.50",
+    SOFT_KILL_OVERAGE_USD: "0.80",
+    HARD_KILL_OVERAGE_USD: "0.95",
+    R2_STANDARD_STORAGE_RATE: "0.015",
+    GUARD_SCOPE: "",
+    ALLOW_ALL_SCOPE: "true",
+    SELF_SCRIPT_NAME: "cf-spend-guard",
+    DRY_RUN: "false",
+    CF_API_TOKEN: "test-cf-token",
+    GUARD_API_KEY: "test-guard-key",
+    ...overrides,
+  };
+}
+
+function makeScript(name: string, partial: Partial<ScriptInfo> = {}): ScriptInfo {
+  return {
+    name,
+    etag: "e1",
+    hasModules: true,
+    bindings: createEmptyBindings(),
+    ownsDurableObjects: false,
+    ownsWorkflows: false,
+    unstubbableReason: null,
+    ...partial,
+  };
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("determineStage with CYCLE_OVERRIDE", () => {
+  it("evaluates ok / warn / soft_kill / hard_kill thresholds and shifts them with CYCLE_OVERRIDE", () => {
+    const cfg = validateConfig(makeTestEnv());
+    expect(determineStage(0.49, cfg, null)).toBe("ok");
+    expect(determineStage(0.5, cfg, null)).toBe("warn");
+    expect(determineStage(0.8, cfg, null)).toBe("soft_kill");
+    expect(determineStage(0.95, cfg, null)).toBe("hard_kill");
+
+    // With +$1.00 cycle override: warn=$1.50, soft=$1.80, hard=$1.95
+    const override = {
+      periodKey: "2026-12-01",
+      extraOverageUsd: 1.0,
+      exemptScripts: [],
+      updatedAt: "2026-12-16T00:00:00Z",
+      note: "headroom",
+    };
+    expect(determineStage(1.2, cfg, override)).toBe("ok");
+    expect(determineStage(1.5, cfg, override)).toBe("warn");
+    expect(determineStage(1.85, cfg, override)).toBe("soft_kill");
+    expect(determineStage(1.96, cfg, override)).toBe("hard_kill");
+  });
+});
+
+describe("selectSoftKillTargets — active delta & service attribution", () => {
+  it("NEVER kills an idle Worker (delta === 0) when static storage or Pages causes overage", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw: RawUsageData = createEmptyRawUsage();
+    // Idle worker had 1000 requests previously and 1000 requests now (delta = 0)
+    raw.workers.set("idle-worker", { requests: 1_000, cpuTimeUs: 100_000 });
+    // Static D1 storage causes $1.50 overage (7 GB-mo across 30 days)
+    raw.d1DailyStorage.set(
+      "db-static",
+      Array.from({ length: 30 }, (_, i) => ({
+        date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+        bytes: 7e9,
+      })),
+    );
+    raw.pages.set("pages-app", { requests: 15_000_000, cpuTimeP50Ms: 5 });
+
+    const prev: PrevMetricsSnapshot = {
+      periodKey: "2026-12-01",
+      capturedAt: "2026-12-16T00:00:00Z",
+      workers: { "idle-worker": { requests: 1_000, cpuMs: 100 } },
+      d1: {},
+      kv: {},
+      durableObjects: {},
+      r2: {},
+      queues: {},
+      vectorize: {},
+      ai: { totalNeurons: 0, byModel: {} },
+      observability: {},
+    };
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: prev,
+      periodKey: "2026-12-01",
+      scripts: [makeScript("idle-worker"), makeScript("cf-spend-guard")],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map(),
+    });
+
+    expect(selection.targets).toHaveLength(0);
+    expect(selection.unstubbableWarnings.some((w) => w.reason.toLowerCase().includes("pages"))).toBe(true);
+  });
+
+  it("maps active D1 delta to bound Worker and skips idle sibling Worker", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    raw.d1Ops.set("db-hot", { rowsRead: 26_000_000_000, rowsWritten: 0 });
+    raw.workers.set("hot-api", { requests: 20_000, cpuTimeUs: 2_000_000 });
+    raw.workers.set("idle-api", { requests: 50_000, cpuTimeUs: 5_000_000 });
+
+    const prev: PrevMetricsSnapshot = {
+      periodKey: "2026-12-01",
+      capturedAt: "2026-12-16T00:00:00Z",
+      workers: {
+        "hot-api": { requests: 10_000, cpuMs: 1_000 },
+        "idle-api": { requests: 50_000, cpuMs: 5_000 }, // delta = 0!
+      },
+      d1: { "db-hot": { rowsRead: 25_000_000_000, rowsWritten: 0 } },
+      kv: {},
+      durableObjects: {},
+      r2: {},
+      queues: {},
+      vectorize: {},
+      ai: { totalNeurons: 0, byModel: {} },
+      observability: {},
+    };
+
+    const hotScript = makeScript("hot-api", {
+      bindings: { ...createEmptyBindings(), d1: ["db-hot"] },
+    });
+    const idleScript = makeScript("idle-api");
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: prev,
+      periodKey: "2026-12-01",
+      scripts: [hotScript, idleScript],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map(),
+    });
+
+    expect(selection.targets.map((t) => t.script.name)).toEqual(["hot-api"]);
+  });
+
+  it("targets external DO caller Workers while marking DO owner unstubbable", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    raw.doOps.set("do-owner", {
+      requests: 8_000_000,
+      activeTimeUs: 5_000_000_000_000,
+      sqliteRowsRead: 0,
+      sqliteRowsWritten: 0,
+      legacyReads: 0,
+      legacyWrites: 0,
+      legacyDeletes: 0,
+    });
+
+    const doOwner = makeScript("do-owner", {
+      ownsDurableObjects: true,
+      unstubbableReason: "Defines Durable Object classes",
+    });
+    const doCaller = makeScript("gateway-worker", {
+      bindings: {
+        ...createEmptyBindings(),
+        doExternal: [{ className: "RoomDO", scriptName: "do-owner" }],
+      },
+    });
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: null,
+      periodKey: "2026-12-01",
+      scripts: [doOwner, doCaller],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map(),
+    });
+
+    expect(selection.targets.map((t) => t.script.name)).toEqual(["gateway-worker"]);
+    expect(selection.unstubbableWarnings.some((w) => w.script === "do-owner")).toBe(true);
+  });
+
+  it("prefers Queue producer over consumer in Stage 2 (sparing consumer to avoid max_retries message loss)", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    raw.queuesOps.set("q-1", { name: "events-q", ops: 4_000_000 });
+
+    const qProducer = makeScript("ingest-producer", {
+      bindings: { ...createEmptyBindings(), queueProducers: ["events-q"] },
+    });
+    const qConsumer = makeScript("batch-consumer", {
+      bindings: { ...createEmptyBindings(), queueConsumers: ["events-q"] },
+    });
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: null,
+      periodKey: "2026-12-01",
+      scripts: [qProducer, qConsumer],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map([["q-1", { queue_id: "q-1", queue_name: "events-q" }]]),
+    });
+
+    expect(selection.targets.map((t) => t.script.name)).toEqual(["ingest-producer"]);
+  });
+
+  it("handles prototype-polluting script name 'constructor' cleanly in soft_kill attribution", () => {
+    const cfg = validateConfig(makeTestEnv());
+    const raw = createEmptyRawUsage();
+    raw.workers.set("constructor", { requests: 14_000_000, cpuTimeUs: 100_000 });
+
+    const priced = calculatePricing(raw, { daysInCycle: 30, r2StandardStorageRate: 0.015 });
+    const selection = selectSoftKillTargets({
+      config: cfg,
+      raw,
+      pricing: priced,
+      prevMetrics: null,
+      periodKey: "2026-12-01",
+      scripts: [makeScript("constructor")],
+      killedMap: new Map(),
+      exemptScripts: new Set(),
+      queuesById: new Map(),
+    });
+    expect(selection.targets.map((t) => t.script.name)).toEqual(["constructor"]);
+  });
+});
+
+describe("evaluateSpendGuard end-to-end stages", () => {
+  function mockCfAccount(params: {
+    workerRequests: number;
+    scripts: Array<{ id: string; etag?: string; migration_tag?: string }>;
+    liveVersionByScript?: Record<string, string>;
+    killedScriptsOut?: string[];
+  }) {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+
+      if (url.endsWith("/graphql")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        if (body.query?.includes("workersInvocationsAdaptive")) {
+          return jsonRes({
+            data: {
+              viewer: {
+                accounts: [
+                  {
+                    workers: params.scripts
+                      .filter((s) => s.id !== "cf-spend-guard")
+                      .map((s) => ({
+                        dimensions: { scriptName: s.id },
+                        sum: { requests: params.workerRequests, cpuTimeUs: 1_000_000 },
+                      })),
+                    pages: [],
+                    d1Ops: [],
+                    d1Storage: [],
+                    kvOps: [],
+                    kvStorage: [],
+                    doInvocations: [],
+                    doPeriodic: [],
+                    doStorage: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return jsonRes({ data: { viewer: { accounts: [{}] } } });
+      }
+
+      if (method === "GET" && url.endsWith("/workers/scripts")) {
+        return jsonRes({
+          success: true,
+          result: params.scripts.map((s) => ({
+            id: s.id,
+            etag: s.etag ?? "e1",
+            has_modules: true,
+            migration_tag: s.migration_tag,
+          })),
+        });
+      }
+      if (method === "GET" && url.includes("/deployments")) {
+        const match = /\/workers\/scripts\/([^/]+)\/deployments/.exec(url);
+        const name = decodeURIComponent(match?.[1] ?? "");
+        const ver = params.liveVersionByScript?.[name] ?? `live-${name}`;
+        return jsonRes({
+          success: true,
+          result: { deployments: [{ versions: [{ version_id: ver, percentage: 100 }] }] },
+        });
+      }
+      if (method === "GET" && url.includes("/versions/")) {
+        return jsonRes({
+          success: true,
+          result: { id: "v1", annotations: {}, resources: { bindings: [] } },
+        });
+      }
+      if (method === "POST" && url.endsWith("/versions")) {
+        return jsonRes({ success: true, result: { id: "stub-v99" } });
+      }
+      if (method === "POST" && url.endsWith("/deployments?force=true")) {
+        const match = /\/workers\/scripts\/([^/]+)\/deployments/.exec(url);
+        if (match?.[1]) params.killedScriptsOut?.push(decodeURIComponent(match[1]));
+        return jsonRes({ success: true, result: { id: "dep-99" } });
+      }
+      if (url.includes("/billing/spend-policies")) {
+        return jsonRes({ success: false, errors: [{ code: 10000 }] }, 403);
+      }
+      if (url.includes("/workers/observability/usage")) {
+        return jsonRes({ success: true, result: { ingestedBytes: 0 } });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+  }
+
+  it("logs ci_redeployed_under_limit in Stage ok without re-killing a CI-redeployed Worker", async () => {
+    const testEnv = makeTestEnv();
+    await saveKilledRecord(testEnv.GUARD_KV, "app-a", {
+      status: "killed",
+      previous: [{ version_id: "orig-a", percentage: 100 }],
+      stubVersionId: "stub-a",
+      killedAt: "2026-12-10T00:00:00Z",
+      updatedAt: "2026-12-10T00:00:00Z",
+      reason: "earlier spike",
+    });
+
+    const killedOut: string[] = [];
+    mockCfAccount({
+      workerRequests: 1_000, // under limit -> stage ok
+      scripts: [{ id: "app-a" }, { id: "cf-spend-guard" }],
+      liveVersionByScript: { "app-a": "ci-new-v2" },
+      killedScriptsOut: killedOut,
+    });
+
+    const snapshot = await evaluateSpendGuard(testEnv, {
+      actor: "cron",
+      now: new Date("2026-12-16T00:00:00Z"),
+    });
+
+    expect(snapshot.budget.stage).toBe("ok");
+    expect(killedOut).toEqual([]); // NOT re-killed under limit!
+    expect(snapshot.lastActions.some((a) => a.action === "ci_redeployed_under_limit")).toBe(true);
+    const audit = await getAuditLog(testEnv.GUARD_KV);
+    expect(audit.some((e) => e.type === "ci_redeployed_under_limit" && e.script === "app-a")).toBe(true);
+  });
+
+  it("stubs ALL stubbable in-scope Workers in Stage hard_kill EXCEPT SELF_SCRIPT_NAME and exemptScripts", async () => {
+    const testEnv = makeTestEnv();
+    await saveCycleOverride(testEnv.GUARD_KV, {
+      periodKey: "2026-12-01",
+      extraOverageUsd: 0,
+      exemptScripts: ["critical-billing"],
+      updatedAt: "2026-12-16T00:00:00Z",
+      note: "Keep billing alive",
+    });
+    // Also seed PREV_METRICS so we test hard_kill stubs even idle Workers
+    await savePrevMetrics(testEnv.GUARD_KV, {
+      periodKey: "2026-12-01",
+      capturedAt: "2026-12-15T23:55:00Z",
+      workers: {},
+      d1: {},
+      kv: {},
+      durableObjects: {},
+      r2: {},
+      queues: {},
+      vectorize: {},
+      ai: { totalNeurons: 0, byModel: {} },
+      observability: {},
+    });
+
+    const killedOut: string[] = [];
+    // 3 non-guard scripts * 5M req = 15M req -> 5M overage * $0.30 = $1.50 >= $0.95 hard_kill
+    mockCfAccount({
+      workerRequests: 5_000_000,
+      scripts: [
+        { id: "app-one" },
+        { id: "critical-billing" },
+        { id: "do-owner", migration_tag: "v1" },
+        { id: "cf-spend-guard" },
+      ],
+      killedScriptsOut: killedOut,
+    });
+
+    const snapshot = await evaluateSpendGuard(testEnv, {
+      actor: "cron",
+      now: new Date("2026-12-16T00:00:00Z"),
+    });
+
+    expect(snapshot.budget.stage).toBe("hard_kill");
+    expect(killedOut).toEqual(["app-one"]);
+    expect(killedOut).not.toContain("cf-spend-guard");
+    expect(killedOut).not.toContain("critical-billing");
+    expect(killedOut).not.toContain("do-owner");
+    expect(await getKilledRecord(testEnv.GUARD_KV, "app-one")).not.toBeNull();
+  });
+});

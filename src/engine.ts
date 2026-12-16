@@ -1,0 +1,1097 @@
+import { formatStageAlert, sendAlert } from "./alerts";
+import type { CfDoNamespace, CfQueueSummary } from "./cloudflare-api";
+import { collectAccountUsage } from "./collector";
+import { getBillingPeriod, inScope, normalizeId, validateConfig, type GuardConfig } from "./config";
+import { detectRedeployedDrifts, killScript, listKilledRecords } from "./kill-switch";
+import {
+  PRICING_RATES,
+  calculatePricing,
+  type PricingResult,
+  type RawUsageData,
+} from "./pricing";
+import {
+  appendAuditEvents,
+  getCycleOverride,
+  getPrevMetrics,
+  saveDailyPoint,
+  saveLastSnapshot,
+  savePrevMetrics,
+} from "./state";
+import type {
+  ActionRecord,
+  AuditEvent,
+  CycleOverride,
+  D1InventoryRow,
+  DailyHistoryPoint,
+  DoInventoryRow,
+  GuardStage,
+  KilledRecord,
+  KvInventoryRow,
+  OtherServiceRow,
+  PagesInventoryRow,
+  PrevMetricsSnapshot,
+  ScriptInfo,
+  ServiceId,
+  UsageSnapshot,
+  WorkerGuardStatus,
+  WorkerInventoryRow,
+} from "./types";
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+export function determineStage(
+  totalOverageUsd: number,
+  config: GuardConfig,
+  override: CycleOverride | null,
+): GuardStage {
+  const extra = Math.max(0, override?.extraOverageUsd ?? 0);
+  if (totalOverageUsd >= config.hardKillOverageUsd + extra) return "hard_kill";
+  if (totalOverageUsd >= config.softKillOverageUsd + extra) return "soft_kill";
+  if (totalOverageUsd >= config.warnOverageUsd + extra) return "warn";
+  return "ok";
+}
+
+function posDelta(current: number, previous: number | undefined, hasPrev: boolean): number {
+  if (!hasPrev || previous === undefined) return Math.max(0, current);
+  return Math.max(0, current - previous);
+}
+
+function lookupRecord<T>(rec: Record<string, T> | undefined, key: string): T | undefined {
+  if (!rec || !Object.prototype.hasOwnProperty.call(rec, key)) return undefined;
+  return rec[key];
+}
+
+export interface SoftKillCandidate {
+  script: ScriptInfo;
+  score: number;
+  reasons: string[];
+}
+
+export interface SoftKillSelection {
+  targets: SoftKillCandidate[];
+  unstubbableWarnings: ActionRecord[];
+}
+
+export function selectSoftKillTargets(params: {
+  config: GuardConfig;
+  raw: RawUsageData;
+  pricing: PricingResult;
+  prevMetrics: PrevMetricsSnapshot | null;
+  periodKey: string;
+  scripts: ScriptInfo[];
+  killedMap: Map<string, KilledRecord>;
+  exemptScripts: Set<string>;
+  queuesById: Map<string, CfQueueSummary>;
+}): SoftKillSelection {
+  const {
+    config,
+    raw,
+    pricing,
+    prevMetrics,
+    periodKey,
+    scripts,
+    killedMap,
+    exemptScripts,
+    queuesById,
+  } = params;
+
+  const hasPrev = Boolean(prevMetrics && prevMetrics.periodKey === periodKey);
+
+  const scriptByName = new Map<string, ScriptInfo>();
+  for (const s of scripts) scriptByName.set(s.name, s);
+
+  const isEligibleToStub = (s: ScriptInfo): boolean => {
+    if (s.unstubbableReason !== null) return false;
+    if (!inScope(config, s.name)) return false;
+    if (exemptScripts.has(s.name)) return false;
+    const rec = killedMap.get(s.name);
+    if (rec && rec.status === "killed") return false;
+    return true;
+  };
+
+  // Reverse binding indices (prototype-safe Maps)
+  const workersByD1 = new Map<string, ScriptInfo[]>();
+  const workersByKv = new Map<string, ScriptInfo[]>();
+  const workersByR2 = new Map<string, ScriptInfo[]>();
+  const workersByVectorize = new Map<string, ScriptInfo[]>();
+  const externalCallersByDoOwner = new Map<string, ScriptInfo[]>();
+  const queueProducersByName = new Map<string, ScriptInfo[]>();
+  const queueConsumersByName = new Map<string, ScriptInfo[]>();
+  const aiWorkers: ScriptInfo[] = [];
+
+  const pushMap = (map: Map<string, ScriptInfo[]>, key: string, s: ScriptInfo) => {
+    const list = map.get(key) ?? [];
+    if (!list.includes(s)) list.push(s);
+    map.set(key, list);
+  };
+
+  for (const s of scripts) {
+    for (const id of s.bindings.d1) pushMap(workersByD1, id, s);
+    for (const id of s.bindings.kv) pushMap(workersByKv, normalizeId(id), s);
+    for (const b of s.bindings.r2) pushMap(workersByR2, b, s);
+    for (const idx of s.bindings.vectorize) pushMap(workersByVectorize, idx, s);
+    for (const ext of s.bindings.doExternal) pushMap(externalCallersByDoOwner, ext.scriptName, s);
+    for (const q of s.bindings.queueProducers) pushMap(queueProducersByName, q, s);
+    for (const q of s.bindings.queueConsumers) pushMap(queueConsumersByName, q, s);
+    if (s.bindings.ai) aiWorkers.push(s);
+  }
+
+  const candidateMap = new Map<string, SoftKillCandidate>();
+  const unstubbableMap = new Map<string, ActionRecord>();
+
+  const addUnstubbable = (script: string, reason: string, detail: string) => {
+    const key = `${script}:${reason}`;
+    if (!unstubbableMap.has(key)) {
+      unstubbableMap.set(key, { script, action: "unstubbable", reason, detail });
+    }
+  };
+
+  const addScore = (script: ScriptInfo, deltaScore: number, reason: string) => {
+    if (deltaScore <= 0) return;
+    if (script.unstubbableReason !== null) {
+      addUnstubbable(script.name, reason, script.unstubbableReason);
+      return;
+    }
+    if (!isEligibleToStub(script)) return;
+    let entry = candidateMap.get(script.name);
+    if (!entry) {
+      entry = { script, score: 0, reasons: [] };
+      candidateMap.set(script.name, entry);
+    }
+    entry.score += deltaScore;
+    if (!entry.reasons.includes(reason)) {
+      entry.reasons.push(reason);
+    }
+  };
+
+  const distributeScore = (targets: ScriptInfo[], totalDeltaScore: number, reason: string) => {
+    if (totalDeltaScore <= 0) return;
+    const eligible = targets.filter(isEligibleToStub);
+    for (const s of targets) {
+      if (s.unstubbableReason !== null && s.name !== config.selfScriptName) {
+        addUnstubbable(s.name, reason, s.unstubbableReason);
+      }
+    }
+    if (eligible.length === 0) return;
+    const share = totalDeltaScore / eligible.length;
+    for (const s of eligible) {
+      addScore(s, share, reason);
+    }
+  };
+
+  // 1. Workers (direct scriptName active delta)
+  for (const [name, u] of raw.workers.entries()) {
+    const prev = lookupRecord(prevMetrics?.workers, name);
+    const dReq = posDelta(u.requests, prev?.requests, hasPrev);
+    const dCpuMs = posDelta(u.cpuTimeUs / 1_000, prev?.cpuMs, hasPrev);
+    const score = dReq * PRICING_RATES.workersReqPerUnit + dCpuMs * PRICING_RATES.workersCpuMsPerUnit;
+    if (score > 0) {
+      const s = scriptByName.get(name);
+      if (s) {
+        addScore(s, score, `Workers active delta (+${Math.round(dReq)} req, +${Math.round(dCpuMs)} ms CPU)`);
+      }
+    }
+  }
+
+  // 2. D1 (active rowsRead / rowsWritten delta -> bound Workers)
+  for (const [dbId, ops] of raw.d1Ops.entries()) {
+    const prev = lookupRecord(prevMetrics?.d1, dbId);
+    const dRead = posDelta(ops.rowsRead, prev?.rowsRead, hasPrev);
+    const dWrite = posDelta(ops.rowsWritten, prev?.rowsWritten, hasPrev);
+    const score = dRead * PRICING_RATES.d1ReadPerUnit + dWrite * PRICING_RATES.d1WritePerUnit;
+    if (score > 0) {
+      const dbName = raw.d1Names.get(dbId) ?? dbId;
+      distributeScore(
+        workersByD1.get(dbId) ?? [],
+        score,
+        `D1 ${dbName} active delta (+${Math.round(dRead)} read, +${Math.round(dWrite)} write)`,
+      );
+    }
+  }
+
+  // 3. KV (normalized namespaceId active delta -> bound Workers)
+  for (const [rawId, ops] of raw.kvOps.entries()) {
+    const id = normalizeId(rawId);
+    const prev = lookupRecord(prevMetrics?.kv, id);
+    const dR = posDelta(ops.reads, prev?.reads, hasPrev);
+    const dW = posDelta(ops.writes, prev?.writes, hasPrev);
+    const dD = posDelta(ops.deletes, prev?.deletes, hasPrev);
+    const dL = posDelta(ops.lists, prev?.lists, hasPrev);
+    const score =
+      dR * PRICING_RATES.kvReadPerUnit +
+      dW * PRICING_RATES.kvWritePerUnit +
+      dD * PRICING_RATES.kvDeletePerUnit +
+      dL * PRICING_RATES.kvListPerUnit;
+    if (score > 0) {
+      const kvName = raw.kvNames.get(id) ?? id;
+      distributeScore(workersByKv.get(id) ?? [], score, `KV ${kvName} active delta`);
+    }
+  }
+
+  // 4. R2 (active Class A / Class B delta -> bound Workers)
+  for (const [bucket, ops] of raw.r2Ops.entries()) {
+    const prev = lookupRecord(prevMetrics?.r2, bucket);
+    const dA = posDelta(ops.classA, prev?.classA, hasPrev);
+    const dB = posDelta(ops.classB, prev?.classB, hasPrev);
+    const dIaA = posDelta(ops.iaClassA, prev?.iaClassA, hasPrev);
+    const dIaB = posDelta(ops.iaClassB, prev?.iaClassB, hasPrev);
+    const score =
+      dA * PRICING_RATES.r2StdClassAPerUnit +
+      dB * PRICING_RATES.r2StdClassBPerUnit +
+      dIaA * PRICING_RATES.r2IaClassAPerUnit +
+      dIaB * PRICING_RATES.r2IaClassBPerUnit;
+    if (score > 0) {
+      distributeScore(workersByR2.get(bucket) ?? [], score, `R2 bucket ${bucket} active ops`);
+    }
+  }
+
+  // 5. Vectorize (active queried dimensions -> bound Workers)
+  for (const [idx, v] of raw.vectorize.entries()) {
+    const prev = lookupRecord(prevMetrics?.vectorize, idx);
+    const dQ = posDelta(v.queriedDims, prev?.queriedDims, hasPrev);
+    const score = dQ * PRICING_RATES.vectorizeQueriedPerUnit;
+    if (score > 0) {
+      distributeScore(workersByVectorize.get(idx) ?? [], score, `Vectorize ${idx} active queries`);
+    }
+  }
+
+  // 6. Durable Objects: owner is unstubbable (prominent warning), BUT target external callers!
+  for (const [ownerName, ops] of raw.doOps.entries()) {
+    const prev = lookupRecord(prevMetrics?.durableObjects, ownerName);
+    const dReq = posDelta(ops.requests, prev?.requests, hasPrev);
+    const gbS = (ops.activeTimeUs / 1_000_000) * 0.125;
+    const dGBs = posDelta(gbS, prev?.gbSeconds, hasPrev);
+    const dRead = posDelta(ops.sqliteRowsRead, prev?.rowsRead, hasPrev);
+    const dWrite = posDelta(ops.sqliteRowsWritten, prev?.rowsWritten, hasPrev);
+    const score =
+      dReq * PRICING_RATES.doReqPerUnit +
+      dGBs * PRICING_RATES.doDurationPerGBs +
+      dRead * PRICING_RATES.doSqliteReadPerUnit +
+      dWrite * PRICING_RATES.doSqliteWritePerUnit;
+    if (score > 0) {
+      addUnstubbable(
+        ownerName,
+        `Durable Objects active delta (+${Math.round(dReq)} req, +${dGBs.toFixed(1)} GB-s)`,
+        "DO owner Worker cannot be stubbed; configure Native DO Spend Policy ($0.95) and stub external callers.",
+      );
+      distributeScore(
+        externalCallersByDoOwner.get(ownerName) ?? [],
+        score,
+        `External caller of DO owner ${ownerName} (cut traffic before $0.95 Native DO Policy)`,
+      );
+    }
+  }
+
+  // 7. Observability: map service generating log byte delta to corresponding Worker
+  for (const [svcName, bytes] of raw.observabilityByService.entries()) {
+    const prev = lookupRecord(prevMetrics?.observability, svcName);
+    const dBytes = posDelta(bytes, prev?.bytes, hasPrev);
+    const dGB = dBytes / 1_000_000_000;
+    const score =
+      dGB * (PRICING_RATES.obsIngestPerGB + PRICING_RATES.obsRetentionFactor * PRICING_RATES.obsStoragePerGBMo);
+    if (score > 0) {
+      const s = scriptByName.get(svcName);
+      if (s) {
+        addScore(s, score, `Observability logs active delta (+${dGB.toFixed(3)} GB)`);
+      }
+    }
+  }
+
+  // 8. Workers AI: map active neuron delta to Workers holding `ai` binding + report top modelId
+  let totalAiNeurons = 0;
+  const aiByModel = new Map<string, number>();
+  for (const row of raw.aiDailyByModel) {
+    totalAiNeurons += row.neurons;
+    aiByModel.set(row.modelId, (aiByModel.get(row.modelId) ?? 0) + row.neurons);
+  }
+  const dAiNeurons = posDelta(totalAiNeurons, prevMetrics?.ai?.totalNeurons, hasPrev);
+  if (dAiNeurons > 0) {
+    const topModel =
+      [...aiByModel.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "unknown-model";
+    const score = dAiNeurons * PRICING_RATES.aiPerNeuron;
+    distributeScore(
+      aiWorkers,
+      score,
+      `Workers AI active delta (+${Math.round(dAiNeurons)} neurons, top model: ${topModel})`,
+    );
+  }
+
+  // 9. Queues: join queueId -> queue_name; prioritize PRODUCERS in Stage 2, consumers only if no producers!
+  for (const [queueId, q] of raw.queuesOps.entries()) {
+    const prev = lookupRecord(prevMetrics?.queues, queueId);
+    const dOps = posDelta(q.ops, prev?.ops, hasPrev);
+    const score = dOps * PRICING_RATES.queuesPerUnit;
+    if (score > 0) {
+      const qName = queuesById.get(queueId)?.queue_name ?? q.name;
+      const producers = (queueProducersByName.get(qName) ?? []).filter(isEligibleToStub);
+      if (producers.length > 0) {
+        distributeScore(producers, score, `Queue ${qName} producer active delta (+${Math.round(dOps)} ops)`);
+      } else {
+        // Only fall back to consumers in Stage 2 when no stubbable producer exists
+        distributeScore(
+          queueConsumersByName.get(qName) ?? [],
+          score,
+          `Queue ${qName} consumer fallback (no stubbable producer found)`,
+        );
+      }
+    }
+  }
+
+  // 10. Non-stubbable services warnings (Pages Functions, Workflows, Builds, Static Storage)
+  let pagesTotalReq = 0;
+  for (const p of raw.pages.values()) pagesTotalReq += p.requests;
+  if (pagesTotalReq > 0 && pricing.services.workers.overageUsd > 0) {
+    addUnstubbable(
+      "pages-functions",
+      `Pages Functions (${pagesTotalReq.toLocaleString("en-US")} req pooled in Workers quota)`,
+      "Cloudflare Pages Functions cannot be stubbed via Workers Versions API.",
+    );
+  }
+  if (pricing.services.workflows.overageUsd > 0) {
+    addUnstubbable(
+      "workflows",
+      `Workflows overage ($${pricing.services.workflows.overageUsd.toFixed(4)})`,
+      "Workflows cannot be stubbed safely via Workers Versions API.",
+    );
+  }
+  if (pricing.services.builds.overageUsd > 0) {
+    addUnstubbable(
+      "workers-builds",
+      `Workers Builds overage ($${pricing.services.builds.overageUsd.toFixed(4)})`,
+      "Workers Builds CI minutes cannot be stubbed; pause CI/Git triggers instead.",
+    );
+  }
+  const storageServices: Array<[ServiceId, string]> = [
+    ["d1", "D1 static storage"],
+    ["kv", "KV static storage"],
+    ["r2", "R2 static storage"],
+    ["durable_objects", "DO static storage"],
+  ];
+  for (const [svcId, label] of storageServices) {
+    const storageOverage = pricing.services[svcId].metrics
+      .filter((m) => m.unit === "GB-mo")
+      .reduce((sum, m) => sum + m.overageUsd, 0);
+    if (storageOverage > 0) {
+      addUnstubbable(
+        `${svcId}-storage`,
+        `${label} overage ($${storageOverage.toFixed(4)})`,
+        "Accrued storage persists even when Workers are stubbed; prune data to reduce future billing.",
+      );
+    }
+  }
+
+  // Rank ONLY active candidates with score > 0 (never stub idle delta === 0 Workers!)
+  const ranked = [...candidateMap.values()]
+    .filter((c) => c.score > 0)
+    .sort((a, b) => b.score - a.score);
+
+  const totalScore = ranked.reduce((s, c) => s + c.score, 0);
+  const selected: SoftKillCandidate[] = [];
+  let covered = 0;
+  for (const cand of ranked) {
+    selected.push(cand);
+    covered += cand.score;
+    if (totalScore > 0 && covered / totalScore >= 0.8) {
+      break;
+    }
+  }
+
+  return {
+    targets: selected,
+    unstubbableWarnings: [...unstubbableMap.values()],
+  };
+}
+
+function buildPrevMetrics(
+  periodKey: string,
+  capturedAt: string,
+  raw: RawUsageData,
+): PrevMetricsSnapshot {
+  const workers: PrevMetricsSnapshot["workers"] = Object.create(null);
+  for (const [k, v] of raw.workers.entries()) {
+    workers[k] = { requests: v.requests, cpuMs: v.cpuTimeUs / 1_000 };
+  }
+  const d1: PrevMetricsSnapshot["d1"] = Object.create(null);
+  for (const [k, v] of raw.d1Ops.entries()) {
+    d1[k] = { rowsRead: v.rowsRead, rowsWritten: v.rowsWritten };
+  }
+  const kv: PrevMetricsSnapshot["kv"] = Object.create(null);
+  for (const [k, v] of raw.kvOps.entries()) {
+    kv[normalizeId(k)] = { ...v };
+  }
+  const durableObjects: PrevMetricsSnapshot["durableObjects"] = Object.create(null);
+  for (const [k, v] of raw.doOps.entries()) {
+    durableObjects[k] = {
+      requests: v.requests,
+      gbSeconds: (v.activeTimeUs / 1_000_000) * 0.125,
+      rowsRead: v.sqliteRowsRead,
+      rowsWritten: v.sqliteRowsWritten,
+    };
+  }
+  const r2: PrevMetricsSnapshot["r2"] = Object.create(null);
+  for (const [k, v] of raw.r2Ops.entries()) {
+    r2[k] = { ...v };
+  }
+  const queues: PrevMetricsSnapshot["queues"] = Object.create(null);
+  for (const [k, v] of raw.queuesOps.entries()) {
+    queues[k] = { ops: v.ops };
+  }
+  const vectorize: PrevMetricsSnapshot["vectorize"] = Object.create(null);
+  for (const [k, v] of raw.vectorize.entries()) {
+    vectorize[k] = { queriedDims: v.queriedDims };
+  }
+  const byModel: Record<string, number> = Object.create(null);
+  let totalNeurons = 0;
+  for (const row of raw.aiDailyByModel) {
+    totalNeurons += row.neurons;
+    byModel[row.modelId] = (byModel[row.modelId] ?? 0) + row.neurons;
+  }
+  const observability: PrevMetricsSnapshot["observability"] = Object.create(null);
+  for (const [k, v] of raw.observabilityByService.entries()) {
+    observability[k] = { bytes: v };
+  }
+
+  return {
+    periodKey,
+    capturedAt,
+    workers,
+    d1,
+    kv,
+    durableObjects,
+    r2,
+    queues,
+    vectorize,
+    ai: { totalNeurons, byModel },
+    observability,
+  };
+}
+
+function classifyWorkerStatus(
+  script: ScriptInfo,
+  config: GuardConfig,
+  exemptScripts: Set<string>,
+  killedRecord: KilledRecord | null,
+): WorkerGuardStatus {
+  if (script.name === config.selfScriptName) return "Guard-Self";
+  if (script.ownsDurableObjects) return "Protected-DO";
+  if (script.ownsWorkflows) return "Protected-Workflow";
+  if (!script.hasModules) return "Protected-Legacy";
+  if (killedRecord) {
+    if (killedRecord.status === "failed") return "Kill-Failed";
+    if (killedRecord.redeployedVersion && killedRecord.redeployedVersion.length > 0 && killedRecord.status === "killed") {
+      // If redeployed under limit, show CI-Redeployed badge
+      return "CI-Redeployed";
+    }
+    return "Stubbed";
+  }
+  if (exemptScripts.has(script.name)) return "Exempt";
+  if (!inScope(config, script.name)) return "Out-of-Scope";
+  return "Live";
+}
+
+function buildInventories(params: {
+  config: GuardConfig;
+  raw: RawUsageData;
+  pricing: PricingResult;
+  scripts: ScriptInfo[];
+  doNamespaces: CfDoNamespace[];
+  queuesById: Map<string, CfQueueSummary>;
+  killedMap: Map<string, KilledRecord>;
+  exemptScripts: Set<string>;
+  driftedScripts: Set<string>;
+}): UsageSnapshot["resources"] {
+  const {
+    config,
+    raw,
+    pricing,
+    scripts,
+    doNamespaces,
+    queuesById,
+    killedMap,
+    exemptScripts,
+    driftedScripts,
+  } = params;
+
+  const workersByD1 = new Map<string, string[]>();
+  const workersByKv = new Map<string, string[]>();
+  const workersByR2 = new Map<string, string[]>();
+  const workersByVec = new Map<string, string[]>();
+  const workersByQueue = new Map<string, string[]>();
+  const externalCallersByDo = new Map<string, string[]>();
+  const aiWorkers: string[] = [];
+
+  const add = (map: Map<string, string[]>, key: string, worker: string) => {
+    const list = map.get(key) ?? [];
+    if (!list.includes(worker)) list.push(worker);
+    map.set(key, list);
+  };
+
+  for (const s of scripts) {
+    for (const id of s.bindings.d1) add(workersByD1, id, s.name);
+    for (const id of s.bindings.kv) add(workersByKv, normalizeId(id), s.name);
+    for (const b of s.bindings.r2) add(workersByR2, b, s.name);
+    for (const idx of s.bindings.vectorize) add(workersByVec, idx, s.name);
+    for (const q of s.bindings.queueProducers) add(workersByQueue, q, `${s.name} (producer)`);
+    for (const q of s.bindings.queueConsumers) add(workersByQueue, q, `${s.name} (consumer)`);
+    for (const ext of s.bindings.doExternal) add(externalCallersByDo, ext.scriptName, s.name);
+    if (s.bindings.ai) aiWorkers.push(s.name);
+  }
+
+  const workers: WorkerInventoryRow[] = scripts.map((s) => {
+    const usage = raw.workers.get(s.name) ?? { requests: 0, cpuTimeUs: 0 };
+    const obsBytes = raw.observabilityByService.get(s.name) ?? 0;
+    const killedRec = killedMap.get(s.name) ?? null;
+    let status = classifyWorkerStatus(s, config, exemptScripts, killedRec);
+    if (driftedScripts.has(s.name)) {
+      status = "CI-Redeployed";
+    } else if (killedRec && killedRec.status === "killed" && !driftedScripts.has(s.name)) {
+      status = "Stubbed";
+    }
+    return {
+      name: s.name,
+      requests: usage.requests,
+      cpuMs: Math.round((usage.cpuTimeUs / 1_000) * 100) / 100,
+      observabilityBytes: obsBytes,
+      inScope: inScope(config, s.name),
+      status,
+      unstubbableReason: s.unstubbableReason,
+      bindings: s.bindings,
+      killedRecord: killedRec,
+    };
+  });
+
+  const d1Ids = new Set<string>([
+    ...raw.d1Names.keys(),
+    ...raw.d1Ops.keys(),
+    ...pricing.storageBreakdown.d1.keys(),
+  ]);
+  const d1: D1InventoryRow[] = [...d1Ids].map((id) => {
+    const ops = raw.d1Ops.get(id) ?? { rowsRead: 0, rowsWritten: 0 };
+    const st = pricing.storageBreakdown.d1.get(id) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
+    return {
+      id,
+      name: raw.d1Names.get(id) ?? id,
+      rowsRead: ops.rowsRead,
+      rowsWritten: ops.rowsWritten,
+      accruedGBMo: Math.round(st.accruedGBMo * 10_000) / 10_000,
+      projectedEomGBMo: Math.round(st.projectedEomGBMo * 10_000) / 10_000,
+      boundWorkers: workersByD1.get(id) ?? [],
+    };
+  });
+
+  const kvIds = new Set<string>([
+    ...raw.kvNames.keys(),
+    ...raw.kvOps.keys(),
+    ...pricing.storageBreakdown.kv.keys(),
+  ]);
+  const kv: KvInventoryRow[] = [...kvIds].map((rawId) => {
+    const id = normalizeId(rawId);
+    const ops = raw.kvOps.get(id) ?? { reads: 0, writes: 0, deletes: 0, lists: 0 };
+    const st = pricing.storageBreakdown.kv.get(id) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
+    return {
+      id,
+      name: raw.kvNames.get(id) ?? id,
+      reads: ops.reads,
+      writes: ops.writes,
+      deletes: ops.deletes,
+      lists: ops.lists,
+      accruedGBMo: Math.round(st.accruedGBMo * 10_000) / 10_000,
+      projectedEomGBMo: Math.round(st.projectedEomGBMo * 10_000) / 10_000,
+      boundWorkers: workersByKv.get(id) ?? [],
+    };
+  });
+
+  const doRowsMap = new Map<string, DoInventoryRow>();
+  for (const ns of doNamespaces) {
+    const owner = ns.script ?? ns.id;
+    const ops = raw.doOps.get(owner) ?? {
+      requests: 0,
+      activeTimeUs: 0,
+      sqliteRowsRead: 0,
+      sqliteRowsWritten: 0,
+      legacyReads: 0,
+      legacyWrites: 0,
+      legacyDeletes: 0,
+    };
+    const st =
+      (ns.use_sqlite === false
+        ? pricing.storageBreakdown.doLegacy.get(owner)
+        : pricing.storageBreakdown.doSqlite.get(owner)) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
+    doRowsMap.set(owner, {
+      id: ns.id,
+      name: ns.name ?? ns.class ?? owner,
+      ownerScript: owner,
+      className: ns.class ?? "",
+      useSqlite: ns.use_sqlite !== false,
+      requests: ops.requests,
+      gbSeconds: Math.round(((ops.activeTimeUs / 1_000_000) * 0.125) * 100) / 100,
+      rowsRead: ops.sqliteRowsRead,
+      rowsWritten: ops.sqliteRowsWritten,
+      accruedGBMo: Math.round(st.accruedGBMo * 10_000) / 10_000,
+      projectedEomGBMo: Math.round(st.projectedEomGBMo * 10_000) / 10_000,
+      externalCallers: externalCallersByDo.get(owner) ?? [],
+    });
+  }
+  for (const [owner, ops] of raw.doOps.entries()) {
+    if (doRowsMap.has(owner)) continue;
+    const st = pricing.storageBreakdown.doSqlite.get(owner) ?? { accruedGBMo: 0, projectedEomGBMo: 0 };
+    doRowsMap.set(owner, {
+      id: owner,
+      name: owner,
+      ownerScript: owner,
+      className: "",
+      useSqlite: true,
+      requests: ops.requests,
+      gbSeconds: Math.round(((ops.activeTimeUs / 1_000_000) * 0.125) * 100) / 100,
+      rowsRead: ops.sqliteRowsRead,
+      rowsWritten: ops.sqliteRowsWritten,
+      accruedGBMo: Math.round(st.accruedGBMo * 10_000) / 10_000,
+      projectedEomGBMo: Math.round(st.projectedEomGBMo * 10_000) / 10_000,
+      externalCallers: externalCallersByDo.get(owner) ?? [],
+    });
+  }
+  const durableObjects = [...doRowsMap.values()];
+
+  const pages: PagesInventoryRow[] = [...raw.pages.entries()].map(([name, u]) => ({
+    name,
+    requests: u.requests,
+    cpuTimeP50Ms: u.cpuTimeP50Ms,
+  }));
+
+  const otherServices: OtherServiceRow[] = [];
+  const otherSvcIds: Array<[ServiceId, boolean]> = [
+    ["r2", false],
+    ["queues", false],
+    ["workflows", true],
+    ["vectorize", false],
+    ["workers_ai", false],
+    ["observability", false],
+    ["builds", true],
+  ];
+  for (const [svcId, isUnstubbable] of otherSvcIds) {
+    const svc = pricing.services[svcId];
+    for (const item of svc.topResources) {
+      let boundWorkers: string[] = [];
+      if (svcId === "r2") boundWorkers = workersByR2.get(item.id) ?? [];
+      else if (svcId === "queues") {
+        const qName = queuesById.get(item.id)?.queue_name ?? item.name;
+        boundWorkers = workersByQueue.get(qName) ?? [];
+      } else if (svcId === "vectorize") boundWorkers = workersByVec.get(item.id) ?? [];
+      else if (svcId === "workers_ai") boundWorkers = aiWorkers;
+      else if (svcId === "observability") boundWorkers = [item.name];
+      otherServices.push({
+        service: svcId,
+        serviceLabel: svc.label,
+        resourceId: item.id,
+        resourceName: item.name,
+        usageSummary: item.usageSummary,
+        primaryValue: item.primaryValue,
+        unit: item.unit,
+        overageUsd: item.overageUsd,
+        boundWorkers,
+        unstubbable: isUnstubbable,
+      });
+    }
+  }
+
+  return { workers, d1, kv, durableObjects, pages, otherServices };
+}
+
+export interface EvaluateOptions {
+  actor: "cron" | "api";
+  readOnly?: boolean;
+  dryRunOverride?: boolean;
+  now?: Date;
+}
+
+export async function evaluateSpendGuard(
+  env: Env,
+  options: EvaluateOptions,
+): Promise<UsageSnapshot> {
+  const config = validateConfig(env);
+  const now = options.now ?? new Date();
+  const capturedAt = now.toISOString();
+  const period = getBillingPeriod(now, config.billingDay);
+  const effectiveDryRun = options.dryRunOverride ?? config.dryRun;
+
+  const [override, killedMap, prevMetrics, collected] = await Promise.all([
+    getCycleOverride(env.GUARD_KV, period.periodKey),
+    listKilledRecords(env.GUARD_KV),
+    getPrevMetrics(env.GUARD_KV),
+    collectAccountUsage(env, config, period),
+  ]);
+
+  const pricing = calculatePricing(collected.raw, {
+    daysInCycle: period.daysInCycle,
+    r2StandardStorageRate: config.r2StandardStorageRate,
+  });
+
+  const stage = determineStage(pricing.totalOverageUsd, config, override);
+  const extraUsd = Math.max(0, override?.extraOverageUsd ?? 0);
+  const exemptSet = new Set<string>(override?.exemptScripts ?? []);
+  const scriptMap = new Map<string, ScriptInfo>();
+  for (const s of collected.scripts) scriptMap.set(s.name, s);
+
+  const actions: ActionRecord[] = [];
+  const auditEvents: AuditEvent[] = [];
+  const driftedUnderLimit = new Set<string>();
+
+  if (!options.readOnly) {
+    // Detect any KILLED:* script that CI redeployed over the stub
+    const drifts = await detectRedeployedDrifts(env, killedMap);
+
+    if (stage === "ok" || stage === "warn") {
+      for (const drift of drifts) {
+        driftedUnderLimit.add(drift.script);
+        actions.push({
+          script: drift.script,
+          action: "ci_redeployed_under_limit",
+          reason: `CI redeployed while spend is in stage "${stage}" — keeping live`,
+        });
+        auditEvents.push({
+          id: crypto.randomUUID(),
+          at: capturedAt,
+          type: "ci_redeployed_under_limit",
+          stage,
+          script: drift.script,
+          actor: options.actor,
+          summary: `${drift.script} was redeployed by CI while under kill threshold (no re-kill).`,
+        });
+      }
+
+      if (stage === "warn") {
+        auditEvents.push({
+          id: crypto.randomUUID(),
+          at: capturedAt,
+          type: "stage_warn",
+          stage,
+          actor: options.actor,
+          summary: `Spend reached WARN stage ($${pricing.totalOverageUsd.toFixed(4)} overage).`,
+        });
+        const alertMsg = formatStageAlert({
+          accountId: config.accountId,
+          stage,
+          basePlanUsd: config.basePlanUsd,
+          totalOverageUsd: pricing.totalOverageUsd,
+          effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
+          dryRun: effectiveDryRun,
+          services: Object.values(pricing.services),
+          topResources: pricing.topResources,
+          actions,
+        });
+        await sendAlert(env, "warn", `${period.periodKey}:warn`, alertMsg);
+      }
+    } else {
+      // Stage soft_kill or hard_kill:
+      // 1) Immediately re-kill any CI-redeployed script (unless exempt/deleted) & retry failed/pending records
+      const toRekillOrRetry = new Set<string>();
+      for (const drift of drifts) {
+        if (scriptMap.has(drift.script) && !exemptSet.has(drift.script) && inScope(config, drift.script)) {
+          toRekillOrRetry.add(drift.script);
+        }
+      }
+      for (const [name, rec] of killedMap.entries()) {
+        if (
+          scriptMap.has(name) &&
+          (rec.status === "failed" || rec.status === "pending") &&
+          !exemptSet.has(name) &&
+          inScope(config, name)
+        ) {
+          toRekillOrRetry.add(name);
+        }
+      }
+
+      for (const scriptName of toRekillOrRetry) {
+        const info = scriptMap.get(scriptName);
+        if (effectiveDryRun) {
+          actions.push({
+            script: scriptName,
+            action: "dry_run",
+            reason: `Would re-kill CI-redeployed/failed Worker during ${stage}`,
+          });
+          continue;
+        }
+        const res = await killScript(
+          env,
+          config,
+          scriptName,
+          `Re-kill during ${stage} (overage $${pricing.totalOverageUsd.toFixed(4)})`,
+          { scriptInfo: info, stage: "rekill" },
+        );
+        actions.push(res);
+        auditEvents.push({
+          id: crypto.randomUUID(),
+          at: new Date().toISOString(),
+          type: "rekill",
+          stage,
+          script: scriptName,
+          actor: options.actor,
+          summary: `Re-kill ${scriptName}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
+        });
+      }
+
+      // 2) Stage-specific targeting
+      if (stage === "soft_kill") {
+        const selection = selectSoftKillTargets({
+          config,
+          raw: collected.raw,
+          pricing,
+          prevMetrics,
+          periodKey: period.periodKey,
+          scripts: collected.scripts,
+          killedMap,
+          exemptScripts: exemptSet,
+          queuesById: collected.queuesById,
+        });
+
+        for (const warn of selection.unstubbableWarnings) {
+          actions.push(warn);
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: capturedAt,
+            type: "unstubbable_warning",
+            stage,
+            script: warn.script,
+            actor: options.actor,
+            summary: `${warn.script}: ${warn.reason}`,
+          });
+        }
+
+        for (const target of selection.targets) {
+          if (toRekillOrRetry.has(target.script.name)) continue;
+          const reason = target.reasons.join("; ");
+          if (effectiveDryRun) {
+            actions.push({
+              script: target.script.name,
+              action: "dry_run",
+              reason: `Stage soft_kill candidate: ${reason}`,
+            });
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: capturedAt,
+              type: "dry_run",
+              stage,
+              script: target.script.name,
+              actor: options.actor,
+              summary: `[DRY-RUN] Would stub ${target.script.name}: ${reason}`,
+            });
+            continue;
+          }
+          const res = await killScript(env, config, target.script.name, reason, {
+            scriptInfo: target.script,
+            stage: "soft_kill",
+          });
+          actions.push(res);
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: new Date().toISOString(),
+            type: "soft_kill",
+            stage,
+            script: target.script.name,
+            actor: options.actor,
+            summary: `Soft-kill ${target.script.name}: ${res.action} (${reason})`,
+          });
+        }
+      } else {
+        // hard_kill: stub ALL stubbable in-scope Workers excluding SELF_SCRIPT_NAME & exemptScripts
+        const hardReason = `Stage hard_kill: overage $${pricing.totalOverageUsd.toFixed(4)} >= $${(config.hardKillOverageUsd + extraUsd).toFixed(2)}`;
+        for (const s of collected.scripts) {
+          if (s.name === config.selfScriptName) continue;
+          if (exemptSet.has(s.name)) {
+            actions.push({
+              script: s.name,
+              action: "skipped",
+              reason: "Exempt via CYCLE_OVERRIDE",
+            });
+            continue;
+          }
+          if (!inScope(config, s.name)) {
+            actions.push({
+              script: s.name,
+              action: "skipped",
+              reason: "Out of GUARD_SCOPE",
+            });
+            continue;
+          }
+          if (s.unstubbableReason !== null) {
+            actions.push({
+              script: s.name,
+              action: "unstubbable",
+              reason: hardReason,
+              detail: s.unstubbableReason,
+            });
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: capturedAt,
+              type: "unstubbable_warning",
+              stage,
+              script: s.name,
+              actor: options.actor,
+              summary: `Cannot stub ${s.name} during hard_kill: ${s.unstubbableReason}`,
+            });
+            continue;
+          }
+          if (toRekillOrRetry.has(s.name)) continue;
+          const existing = killedMap.get(s.name);
+          if (existing && existing.status === "killed") continue;
+
+          if (effectiveDryRun) {
+            actions.push({
+              script: s.name,
+              action: "dry_run",
+              reason: `Would hard-kill: ${hardReason}`,
+            });
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: capturedAt,
+              type: "dry_run",
+              stage,
+              script: s.name,
+              actor: options.actor,
+              summary: `[DRY-RUN] Would hard-kill ${s.name}`,
+            });
+            continue;
+          }
+
+          const res = await killScript(env, config, s.name, hardReason, {
+            scriptInfo: s,
+            stage: "hard_kill",
+          });
+          actions.push(res);
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: new Date().toISOString(),
+            type: "hard_kill",
+            stage,
+            script: s.name,
+            actor: options.actor,
+            summary: `Hard-kill ${s.name}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
+          });
+        }
+      }
+
+      // Send alerts for killed / rekilled / dry_run / unstubbable / error actions
+      const alertable = actions.filter((a) =>
+        ["killed", "rekilled", "dry_run", "unstubbable", "error"].includes(a.action),
+      );
+      if (alertable.length > 0) {
+        const category = effectiveDryRun ? "dry_run" : stage;
+        const sig = `${period.periodKey}:${category}:${alertable
+          .map((a) => `${a.script}:${a.action}`)
+          .sort()
+          .join(",")}`;
+        const alertMsg = formatStageAlert({
+          accountId: config.accountId,
+          stage,
+          basePlanUsd: config.basePlanUsd,
+          totalOverageUsd: pricing.totalOverageUsd,
+          effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
+          dryRun: effectiveDryRun,
+          services: Object.values(pricing.services),
+          topResources: pricing.topResources,
+          actions: alertable,
+        });
+        await sendAlert(env, category, sig, alertMsg);
+      }
+    }
+
+    // Only update PREV_METRICS during non-readOnly checks so Dashboard refresh never erases cron active delta!
+    await savePrevMetrics(env.GUARD_KV, buildPrevMetrics(period.periodKey, capturedAt, collected.raw));
+    await appendAuditEvents(env.GUARD_KV, auditEvents);
+  }
+
+  // Reload killed records so snapshot reflects latest state after any kills/rekills
+  const latestKilledMap = await listKilledRecords(env.GUARD_KV);
+  const killedObj: Record<string, KilledRecord> = {};
+  for (const [k, v] of latestKilledMap.entries()) {
+    killedObj[k] = v;
+  }
+
+  const resources = buildInventories({
+    config,
+    raw: collected.raw,
+    pricing,
+    scripts: collected.scripts,
+    doNamespaces: collected.doNamespaces,
+    queuesById: collected.queuesById,
+    killedMap: latestKilledMap,
+    exemptScripts: exemptSet,
+    driftedScripts: driftedUnderLimit,
+  });
+
+  const snapshot: UsageSnapshot = {
+    capturedAt,
+    accountId: config.accountId,
+    dryRun: effectiveDryRun,
+    period: {
+      start: period.start.toISOString(),
+      end: period.end.toISOString(),
+      nextStart: period.nextStart.toISOString(),
+      periodKey: period.periodKey,
+      daysInCycle: period.daysInCycle,
+      daysRemaining: period.daysRemaining,
+    },
+    budget: {
+      basePlanUsd: config.basePlanUsd,
+      totalBudgetUsd: config.totalBudgetUsd,
+      overageCapUsd: config.overageCapUsd,
+      effectiveOverageCapUsd: roundUsd(config.overageCapUsd + extraUsd),
+      warnUsd: config.warnOverageUsd,
+      softKillUsd: config.softKillOverageUsd,
+      hardKillUsd: config.hardKillOverageUsd,
+      effectiveWarnUsd: roundUsd(config.warnOverageUsd + extraUsd),
+      effectiveSoftKillUsd: roundUsd(config.softKillOverageUsd + extraUsd),
+      effectiveHardKillUsd: roundUsd(config.hardKillOverageUsd + extraUsd),
+      totalOverageUsd: pricing.totalOverageUsd,
+      totalEstimatedUsd: roundUsd(config.basePlanUsd + pricing.totalOverageUsd),
+      projectedEomStorageOverageUsd: pricing.projectedEomStorageOverageUsd,
+      stage,
+      override,
+    },
+    services: pricing.services,
+    topResources: pricing.topResources,
+    resources,
+    nativeSpendPolicies: collected.nativeSpendPolicies,
+    killed: killedObj,
+    lastActions: actions,
+  };
+
+  // Persist snapshot & daily history point
+  let d1ReadTotal = 0;
+  let d1WriteTotal = 0;
+  for (const o of collected.raw.d1Ops.values()) {
+    d1ReadTotal += o.rowsRead;
+    d1WriteTotal += o.rowsWritten;
+  }
+  let workerReqTotal = 0;
+  let workerCpuTotal = 0;
+  for (const w of collected.raw.workers.values()) {
+    workerReqTotal += w.requests;
+    workerCpuTotal += w.cpuTimeUs / 1_000;
+  }
+  const serviceOverages: Partial<Record<ServiceId, number>> = {};
+  for (const svc of Object.values(pricing.services)) {
+    if (svc.overageUsd > 0) serviceOverages[svc.id] = svc.overageUsd;
+  }
+
+  const dailyPoint: DailyHistoryPoint = {
+    date: capturedAt.slice(0, 10),
+    periodKey: period.periodKey,
+    updatedAt: capturedAt,
+    totalOverageUsd: pricing.totalOverageUsd,
+    d1RowsRead: d1ReadTotal,
+    d1RowsWritten: d1WriteTotal,
+    workerRequests: workerReqTotal,
+    workerCpuMs: Math.round(workerCpuTotal),
+    serviceOverages,
+  };
+
+  await Promise.all([
+    saveLastSnapshot(env.GUARD_KV, snapshot),
+    saveDailyPoint(env.GUARD_KV, dailyPoint),
+  ]);
+
+  return snapshot;
+}
