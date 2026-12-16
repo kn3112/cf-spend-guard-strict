@@ -32,6 +32,7 @@ function makeTestEnv(overrides: Partial<Env> = {}): Env {
     ALLOW_ALL_SCOPE: "true",
     SELF_SCRIPT_NAME: "cf-spend-guard",
     DRY_RUN: "false",
+    PLAN_MODE: "paid",
     CF_API_TOKEN: "test-cf-token",
     GUARD_API_KEY: "test-guard-key",
     ...overrides,
@@ -568,5 +569,154 @@ describe("evaluateSpendGuard end-to-end stages", () => {
       now: new Date("2026-12-16T00:11:00Z"),
     });
     expect(refreshed.resources.workers.find((w) => w.name === "app-x")?.status).toBe("CI-Redeployed");
+  });
+
+  it("PLAN_MODE=free NEVER auto-stubs Workers even when Paid overage and Free quotas exceed 100%, sends Free alert, and populates maxCpuMs/p99CpuMs", async () => {
+    const testEnv = makeTestEnv({
+      PLAN_MODE: "free",
+      FREE_WARN_PCT: "70",
+      FREE_CRIT_PCT: "90",
+      ALERT_WEBHOOK: "https://webhook.example.test/free-hook",
+    });
+
+    const killedScripts: string[] = [];
+    const alertPayloads: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      if (url === "https://webhook.example.test/free-hook") {
+        alertPayloads.push(String(init?.body ?? ""));
+        return new Response(null, { status: 204 });
+      }
+      if (url.endsWith("/graphql")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        if (body.query?.includes("workersInvocationsAdaptive")) {
+          return jsonRes({
+            data: {
+              viewer: {
+                accounts: [
+                  {
+                    workers: [
+                      {
+                        dimensions: { date: "2026-12-16", scriptName: "busy-app" },
+                        sum: { requests: 15_000_000, cpuTimeUs: 500_000_000 },
+                        max: { cpuTime: 250_000 }, // 250 ms > 10 ms Free cap!
+                        quantiles: { cpuTimeP99: 120_000 },
+                      },
+                    ],
+                    pages: [],
+                    d1Ops: [
+                      {
+                        dimensions: { date: "2026-12-16", databaseId: "db-1" },
+                        sum: { rowsRead: 4_500_000, rowsWritten: 190_000 },
+                      },
+                    ],
+                    d1Storage: [],
+                    kvOps: [],
+                    kvStorage: [],
+                    doInvocations: [],
+                    doPeriodic: [],
+                    doSqlStorage: [],
+                    doKvStorage: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return jsonRes({ data: { viewer: { accounts: [{}] } } });
+      }
+      if (method === "GET" && url.endsWith("/workers/scripts")) {
+        return jsonRes({
+          success: true,
+          result: [
+            { id: "busy-app", etag: "e1", has_modules: true },
+            { id: "cf-spend-guard", etag: "e2", has_modules: true },
+          ],
+        });
+      }
+      if (method === "POST" && url.includes("/versions")) {
+        killedScripts.push(url);
+        return jsonRes({ success: true, result: { id: "should-not-happen" } });
+      }
+      if (url.includes("/deployments")) {
+        return jsonRes({ success: true, result: { deployments: [{ versions: [] }] } });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+
+    const snapshot = await evaluateSpendGuard(testEnv, {
+      actor: "cron",
+      now: new Date("2026-12-16T10:00:00Z"),
+    });
+
+    expect(snapshot.planMode).toBe("free");
+    expect(snapshot.budget.stage).toBe("hard_kill"); // Paid simulation shows hard_kill
+    expect(killedScripts).toHaveLength(0); // NEVER auto-stubbed in Free mode!
+    expect(snapshot.lastActions).toHaveLength(0);
+    expect(snapshot.freeTier?.todayStatus).toBe("exceeded");
+    expect(snapshot.freeTier?.upgradeAdvisor.verdict).toBe("upgrade_recommended");
+    const workerRow = snapshot.resources.workers.find((w) => w.name === "busy-app");
+    expect(workerRow?.maxCpuMs).toBeCloseTo(250, 1);
+    expect(workerRow?.p99CpuMs).toBeCloseTo(120, 1);
+    expect(alertPayloads).toHaveLength(1);
+    expect(alertPayloads[0]).toContain("FREE");
+  });
+
+  it("PLAN_MODE=free throttles cron KV writes (skips PREV_METRICS, throttles LAST_SNAPSHOT to 15m and DAILY to 60m) while API refresh writes immediately", async () => {
+    const testEnv = makeTestEnv({
+      PLAN_MODE: "free",
+      FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "15",
+    });
+
+    mockCfAccount({
+      workerRequests: 500,
+      scripts: [{ id: "small-app" }, { id: "cf-spend-guard" }],
+    });
+
+    // Clear previous KV state keys for a clean measurement
+    await testEnv.GUARD_KV.delete("LAST_SNAPSHOT");
+    await testEnv.GUARD_KV.delete("PREV_METRICS");
+    await testEnv.GUARD_KV.delete("DAILY:2026-12-16");
+
+    const putKeys: string[] = [];
+    const origPut = testEnv.GUARD_KV.put.bind(testEnv.GUARD_KV);
+    vi.spyOn(testEnv.GUARD_KV, "put").mockImplementation((async (
+      key: string,
+      value: string | ArrayBuffer | ArrayBufferView | ReadableStream,
+      options?: KVNamespacePutOptions,
+    ) => {
+      putKeys.push(key);
+      return origPut(key, value as string, options);
+    }) as typeof testEnv.GUARD_KV.put);
+
+    // 1) First cron run at 10:00 -> writes LAST_SNAPSHOT + DAILY (NOT PREV_METRICS!)
+    await evaluateSpendGuard(testEnv, { actor: "cron", now: new Date("2026-12-16T10:00:00Z") });
+    expect(putKeys).toContain("LAST_SNAPSHOT");
+    expect(putKeys).toContain("DAILY:2026-12-16");
+    expect(putKeys).not.toContain("PREV_METRICS");
+
+    // 2) Second cron run 5 min later at 10:05 -> 0 snapshot/daily/prev KV writes!
+    putKeys.length = 0;
+    await evaluateSpendGuard(testEnv, { actor: "cron", now: new Date("2026-12-16T10:05:00Z") });
+    const guardWrites5m = putKeys.filter((k) => !k.startsWith("BINDING_CACHE:"));
+    expect(guardWrites5m).toEqual([]);
+
+    // 3) Third cron run 16 min later at 10:16 -> writes LAST_SNAPSHOT only (DAILY still throttled < 60m)
+    putKeys.length = 0;
+    await evaluateSpendGuard(testEnv, { actor: "cron", now: new Date("2026-12-16T10:16:00Z") });
+    const guardWrites16m = putKeys.filter((k) => !k.startsWith("BINDING_CACHE:"));
+    expect(guardWrites16m).toEqual(["LAST_SNAPSHOT"]);
+
+    // 4) Explicit API refresh at 10:17 -> writes LAST_SNAPSHOT immediately even within 15m window
+    putKeys.length = 0;
+    await evaluateSpendGuard(testEnv, {
+      actor: "api",
+      readOnly: true,
+      now: new Date("2026-12-16T10:17:00Z"),
+    });
+    const apiWrites = putKeys.filter((k) => !k.startsWith("BINDING_CACHE:"));
+    expect(apiWrites).toContain("LAST_SNAPSHOT");
   });
 });

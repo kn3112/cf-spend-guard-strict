@@ -47,6 +47,7 @@
             <h1>CF Spend Guard</h1>
             <div class="topbar-meta">
               <span id="meta-account" class="mono muted">Account —</span>
+              <span id="meta-plan-mode" class="pill pill-info">FREE MODE</span>
               <span id="meta-period" class="muted">Cycle —</span>
               <span id="meta-countdown" class="pill pill-neutral">— days left</span>
               <span id="meta-dryrun" class="pill pill-warn" hidden>DRY RUN</span>
@@ -67,51 +68,118 @@
       <main class="content">
         <div id="banner-feedback" class="banner" role="status" hidden></div>
 
-        <!-- Budget Gauge Hero -->
-        <section class="card hero-card" aria-labelledby="budget-heading">
-          <div class="hero-header">
-            <div>
-              <h2 id="budget-heading">Cycle Spend &amp; Budget Guard</h2>
-              <p id="budget-headline" class="budget-figure tabular-nums">$5.00 + $0.0000 / $6.00</p>
-              <p id="budget-subline" class="muted">
-                Projected EOM Storage Overage: <strong id="budget-eom" class="tabular-nums">$0.0000</strong>
-                · Stubbed Workers: <strong id="budget-killed-count" class="tabular-nums">0</strong>
+        <!-- Hero Card: Free Tier Monitor & Paid $5 Simulation -->
+        <section class="card hero-card" aria-labelledby="hero-heading">
+          <div class="hero-top-bar">
+            <h2 id="hero-heading">Free Tier Monitor &amp; Upgrade Advisor</h2>
+            <div class="segmented" role="group" aria-label="Quota view mode">
+              <button type="button" class="seg-btn" id="btn-view-free" data-view-mode="free" aria-pressed="true">
+                Free Tier Quotas
+              </button>
+              <button type="button" class="seg-btn" id="btn-view-paid" data-view-mode="paid" aria-pressed="false">
+                Paid $5 Simulation
+              </button>
+            </div>
+          </div>
+
+          <!-- Free Tier Hero Panel -->
+          <div id="hero-free-panel" class="stack-md">
+            <div class="hero-header">
+              <div>
+                <p id="free-headline" class="budget-figure tabular-nums">Loading Free Tier quotas…</p>
+                <p id="free-subline" class="muted">
+                  Daily UTC reset in <strong id="free-utc-reset" class="tabular-nums">—</strong>
+                  · Auto-kill: <strong id="free-autokill-note">OFF (Free mode)</strong>
+                  · Thresholds: <strong id="free-thresholds" class="tabular-nums">Warn 70% / Crit 90%</strong>
+                </p>
+              </div>
+              <div class="hero-stage">
+                <span id="free-status-badge" class="stage-pill stage-ok">OK</span>
+              </div>
+            </div>
+
+            <div id="advisor-card" class="advisor-card advisor-stay_free">
+              <div class="advisor-head">
+                <div>
+                  <h3>Upgrade Readiness Advisor — Có cần lên gói Paid $5 chưa?</h3>
+                  <p id="advisor-summary" class="muted"></p>
+                </div>
+                <span id="advisor-verdict-badge" class="stage-pill stage-ok">STAY ON FREE</span>
+              </div>
+
+              <div class="advisor-metrics-row">
+                <div class="advisor-stat">
+                  <span class="muted">Paid $5 Est. This Cycle</span>
+                  <strong id="advisor-paid-est" class="tabular-nums">$5.0000 / mo</strong>
+                </div>
+                <div class="advisor-stat">
+                  <span class="muted">Today Peak Quota</span>
+                  <strong id="advisor-today-peak" class="tabular-nums">0.0%</strong>
+                </div>
+                <div class="advisor-stat">
+                  <span class="muted">Cycle Peak Quota</span>
+                  <strong id="advisor-cycle-peak" class="tabular-nums">0.0%</strong>
+                </div>
+              </div>
+
+              <ul id="advisor-reasons" class="advisor-reasons" role="list"></ul>
+              <p id="advisor-kv-note" class="metric-note"></p>
+            </div>
+          </div>
+
+          <!-- Paid $5 Simulation / Guard Hero Panel -->
+          <div id="hero-paid-panel" class="stack-md" hidden>
+            <div id="paid-sim-banner" class="callout-info" hidden>
+              <p>
+                <strong>Simulation Mode:</strong> Guard is currently running with <code>PLAN_MODE="free"</code>
+                (auto-kill disabled). Switch <code>PLAN_MODE="paid"</code> in Worker variables when you subscribe
+                to Workers Paid ($5/mo) to enable the 3-stage automatic kill-switch.
               </p>
             </div>
-            <div class="hero-stage">
-              <span id="stage-badge" class="stage-pill stage-ok">OK</span>
+
+            <div class="hero-header">
+              <div>
+                <p id="budget-headline" class="budget-figure tabular-nums">$5.00 + $0.0000 / $6.00</p>
+                <p id="budget-subline" class="muted">
+                  Projected EOM Storage Overage: <strong id="budget-eom" class="tabular-nums">$0.0000</strong>
+                  · Stubbed Workers: <strong id="budget-killed-count" class="tabular-nums">0</strong>
+                </p>
+              </div>
+              <div class="hero-stage">
+                <span id="stage-badge" class="stage-pill stage-ok">OK</span>
+              </div>
             </div>
-          </div>
 
-          <div id="gauge-container" class="gauge-wrap" aria-label="Overage budget gauge"></div>
+            <div id="gauge-container" class="gauge-wrap" role="region" aria-label="Overage budget gauge"></div>
 
-          <div class="threshold-legend">
-            <span class="legend-item">
-              <span class="dot dot-warn" aria-hidden="true"></span>
-              Warn: <strong id="legend-warn" class="tabular-nums">$0.50</strong>
-            </span>
-            <span class="legend-item">
-              <span class="dot dot-soft" aria-hidden="true"></span>
-              Soft Kill: <strong id="legend-soft" class="tabular-nums">$0.80</strong>
-            </span>
-            <span class="legend-item">
-              <span class="dot dot-hard" aria-hidden="true"></span>
-              Hard Kill: <strong id="legend-hard" class="tabular-nums">$0.95</strong>
-            </span>
-            <span class="legend-item">
-              <span class="dot dot-cap" aria-hidden="true"></span>
-              Cap: <strong id="legend-cap" class="tabular-nums">$1.00</strong>
-            </span>
-          </div>
-
-          <div id="override-banner" class="override-banner" hidden>
-            <div>
-              <strong>Mid-Cycle Override Active</strong>
-              <span id="override-summary" class="muted"></span>
+            <div class="threshold-legend">
+              <span class="legend-item">
+                <span class="dot dot-warn" aria-hidden="true"></span>
+                Warn: <strong id="legend-warn" class="tabular-nums">$0.50</strong>
+              </span>
+              <span class="legend-item">
+                <span class="dot dot-soft" aria-hidden="true"></span>
+                Soft Kill: <strong id="legend-soft" class="tabular-nums">$0.80</strong>
+              </span>
+              <span class="legend-item">
+                <span class="dot dot-hard" aria-hidden="true"></span>
+                Hard Kill: <strong id="legend-hard" class="tabular-nums">$0.95</strong>
+              </span>
+              <span class="legend-item">
+                <span class="dot dot-cap" aria-hidden="true"></span>
+                Cap: <strong id="legend-cap" class="tabular-nums">$1.00</strong>
+              </span>
             </div>
-            <div class="override-actions">
-              <button type="button" class="btn btn-sm btn-secondary" id="btn-override-edit">Edit</button>
-              <button type="button" class="btn btn-sm btn-ghost" id="btn-override-clear">Clear</button>
+
+            <div id="override-banner" class="override-banner" hidden>
+              <div>
+                <strong>Mid-Cycle Override Active</strong>
+                <span id="override-summary" class="muted"></span>
+              </div>
+              <div class="override-actions">
+                <button type="button" class="btn btn-sm btn-secondary" id="btn-override-edit">Edit</button>
+                <button type="button" class="btn btn-sm btn-ghost" id="btn-override-clear">Clear</button>
+              </div>
             </div>
           </div>
         </section>
@@ -119,8 +187,10 @@
         <!-- 12-Service Grid -->
         <section aria-labelledby="services-heading" class="section-block">
           <div class="section-header">
-            <h2 id="services-heading">12 Cloudflare Services (Dec 2026 Paid Rates)</h2>
-            <p class="muted">Accrued overage vs. included quota, plus projected EOM storage where applicable.</p>
+            <h2 id="services-heading">12 Cloudflare Services (Free Tier Quotas — Dec 2026)</h2>
+            <p id="services-subtitle" class="muted">
+              Daily UTC usage vs. Free caps, cycle peak, per-invocation CPU, and account limits.
+            </p>
           </div>
           <div id="services-grid" class="services-grid"></div>
         </section>

@@ -5,6 +5,7 @@ const state = {
   snapshot: null,
   daily: [],
   auditLog: [],
+  viewMode: null,
   activeTab: "workers",
   chartMetric: "totalOverageUsd",
   searchQuery: "",
@@ -59,7 +60,7 @@ function fmtNum(value) {
   if (Math.abs(num) >= 1_000_000_000) return `${(num / 1_000_000_000).toFixed(2)}B`;
   if (Math.abs(num) >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
   if (Math.abs(num) >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
-  if (!Number.isInteger(num)) return num.toFixed(3);
+  if (!Number.isInteger(num)) return num.toFixed(2);
   return num.toLocaleString("en-US");
 }
 
@@ -68,6 +69,27 @@ function fmtDateTime(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+}
+
+function fmtUtcResetCountdown() {
+  const now = new Date();
+  const nextUtcMidnight = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0,
+    0,
+    0,
+  );
+  const diffMin = Math.max(0, Math.floor((nextUtcMidnight - now.getTime()) / 60_000));
+  const hrs = Math.floor(diffMin / 60);
+  const mins = diffMin % 60;
+  return `${hrs}h ${mins}m`;
+}
+
+function getEffectiveViewMode(snapshot) {
+  if (state.viewMode === "free" || state.viewMode === "paid") return state.viewMode;
+  return snapshot?.planMode === "free" ? "free" : "paid";
 }
 
 function announce(message) {
@@ -127,16 +149,134 @@ function showDashboard() {
   document.getElementById("dashboard-view").hidden = false;
 }
 
-/* === Render: Header & Budget Gauge === */
+function freeStatusPill(status) {
+  switch (status) {
+    case "exceeded":
+      return { cls: "pill-danger", text: "Exceeded" };
+    case "critical":
+      return { cls: "pill-soft", text: "Critical" };
+    case "warn":
+      return { cls: "pill-warn", text: "Warn" };
+    default:
+      return { cls: "pill-ok", text: "Within Free" };
+  }
+}
+
+function verdictPillInfo(verdict) {
+  switch (verdict) {
+    case "upgrade_recommended":
+      return { cls: "stage-pill stage-exceeded", text: "UPGRADE TO PAID ($5/MO) RECOMMENDED" };
+    case "consider_paid":
+      return { cls: "stage-pill stage-warn", text: "CONSIDER PAID ($5/MO)" };
+    default:
+      return { cls: "stage-pill stage-ok", text: "STAY ON FREE" };
+  }
+}
+
+function windowLabel(win) {
+  switch (win) {
+    case "day":
+      return "daily UTC";
+    case "month":
+      return "monthly";
+    case "invocation":
+      return "per inv";
+    default:
+      return "account cap";
+  }
+}
+
+/* === Render: Header, Free Tier Advisor & Paid Budget Gauge === */
 function renderHeaderAndBudget(snapshot) {
   const { period, budget } = snapshot;
+  const activePlan = snapshot.planMode === "free" ? "free" : "paid";
+  const viewMode = getEffectiveViewMode(snapshot);
+
   document.getElementById("meta-account").textContent = `Account ${snapshot.accountId.slice(0, 8)}…`;
+  const planBadge = document.getElementById("meta-plan-mode");
+  planBadge.textContent = activePlan === "free" ? "FREE MODE" : "PAID MODE";
+  planBadge.className = activePlan === "free" ? "pill pill-info" : "pill pill-ok";
   document.getElementById("meta-period").textContent =
     `Cycle ${period.start.slice(0, 10)} → ${period.nextStart.slice(0, 10)}`;
   document.getElementById("meta-countdown").textContent = `${period.daysRemaining}d left`;
   document.getElementById("meta-dryrun").hidden = !snapshot.dryRun;
   document.getElementById("meta-updated").textContent = `Updated ${fmtDateTime(snapshot.capturedAt)}`;
 
+  // Sync switcher buttons & panels
+  const showFree = viewMode === "free" && Boolean(snapshot.freeTier);
+  document.getElementById("btn-view-free").setAttribute("aria-pressed", String(showFree));
+  document.getElementById("btn-view-paid").setAttribute("aria-pressed", String(!showFree));
+  document.getElementById("hero-free-panel").hidden = !showFree;
+  document.getElementById("hero-paid-panel").hidden = showFree;
+  document.getElementById("hero-heading").textContent = showFree
+    ? "Free Tier Monitor & Upgrade Advisor"
+    : activePlan === "free"
+      ? "Paid $5 Simulation (Workers Paid Rates)"
+      : "Cycle Spend & Budget Guard";
+  document.getElementById("paid-sim-banner").hidden = activePlan !== "free";
+
+  // Render Free Tier Hero & Upgrade Readiness Advisor
+  if (snapshot.freeTier) {
+    const ft = snapshot.freeTier;
+    const adv = ft.upgradeAdvisor;
+    document.getElementById("free-headline").textContent =
+      ft.todayStatus === "ok"
+        ? `Today OK (${ft.maxPctToday.toFixed(1)}% max) · Cycle Peak ${ft.maxPctCyclePeak.toFixed(1)}%`
+        : `Today Peak ${ft.maxPctToday.toFixed(1)}% of Free Cap (${ft.todayDate} UTC)`;
+    document.getElementById("free-utc-reset").textContent = fmtUtcResetCountdown();
+    document.getElementById("free-autokill-note").textContent =
+      activePlan === "free" ? "OFF (Free plan — manual Stub still available)" : "ACTIVE (Paid mode)";
+    document.getElementById("free-thresholds").textContent = `Warn ${ft.warnPct}% / Crit ${ft.critPct}%`;
+
+    const freeBadge = document.getElementById("free-status-badge");
+    freeBadge.textContent = ft.todayStatus.toUpperCase();
+    freeBadge.className = `stage-pill stage-${ft.todayStatus}`;
+
+    const advisorCard = document.getElementById("advisor-card");
+    advisorCard.className = `advisor-card advisor-${adv.verdict}`;
+    const vInfo = verdictPillInfo(adv.verdict);
+    const vBadge = document.getElementById("advisor-verdict-badge");
+    vBadge.textContent = vInfo.text;
+    vBadge.className = vInfo.cls;
+
+    document.getElementById("advisor-summary").textContent = adv.summary;
+    document.getElementById("advisor-paid-est").textContent =
+      `${fmtUsd(adv.estimatedPaidMonthlyUsd, 4)} / mo (+${fmtUsd(adv.estimatedPaidOverageUsd, 4)} overage)`;
+    document.getElementById("advisor-today-peak").textContent = `${ft.maxPctToday.toFixed(1)}%`;
+    document.getElementById("advisor-cycle-peak").textContent = `${ft.maxPctCyclePeak.toFixed(1)}%`;
+    document.getElementById("advisor-kv-note").textContent = adv.kvGuardWritesNote || "";
+
+    const reasonsList = document.getElementById("advisor-reasons");
+    clearNode(reasonsList);
+    if (adv.reasons.length === 0) {
+      reasonsList.append(
+        el("li", { className: "advisor-reason-item" }, [
+          el("span", { className: "pill pill-ok", textContent: "ALL CLEAR" }),
+          el("span", {
+            textContent: `No Cloudflare service reached ${ft.warnPct}% of Free Tier quotas in this cycle.`,
+          }),
+        ]),
+      );
+    } else {
+      for (const r of adv.reasons) {
+        const pillCls =
+          r.severity === "exceeded"
+            ? "pill-danger"
+            : r.severity === "critical"
+              ? "pill-soft"
+              : "pill-warn";
+        reasonsList.append(
+          el("li", { className: "advisor-reason-item" }, [
+            el("span", { className: `pill ${pillCls}`, textContent: r.severity.toUpperCase() }),
+            el("strong", { textContent: r.metric }),
+            el("span", { className: "muted tabular-nums", textContent: r.detail }),
+          ]),
+        );
+      }
+    }
+  }
+
+  // Render Paid Budget Panel
   const effectiveTotal = budget.basePlanUsd + budget.effectiveOverageCapUsd;
   document.getElementById("budget-headline").textContent =
     `${fmtUsd(budget.basePlanUsd, 2)} + ${fmtUsd(budget.totalOverageUsd, 4)} / ${fmtUsd(effectiveTotal, 2)}`;
@@ -236,6 +376,15 @@ function renderServicesGrid(snapshot) {
   const host = document.getElementById("services-grid");
   clearNode(host);
 
+  const viewMode = getEffectiveViewMode(snapshot);
+  const showFree = viewMode === "free" && Boolean(snapshot.freeTier);
+  document.getElementById("services-heading").textContent = showFree
+    ? "12 Cloudflare Services (Free Tier Quotas — Dec 2026)"
+    : "12 Cloudflare Services (Dec 2026 Paid Rates)";
+  document.getElementById("services-subtitle").textContent = showFree
+    ? "Today (UTC) usage vs. official Free limits, cycle daily peak, per-invocation CPU, and account caps."
+    : "Accrued overage vs. included Paid quota, plus projected EOM storage where applicable.";
+
   const order = [
     "workers",
     "d1",
@@ -250,6 +399,76 @@ function renderServicesGrid(snapshot) {
     "workers_ai",
     "builds",
   ];
+
+  if (showFree) {
+    for (const id of order) {
+      const fsvc = snapshot.freeTier.services[id];
+      if (!fsvc) continue;
+      const isAvail = fsvc.serviceStatus === "active";
+      const pill = isAvail ? freeStatusPill(fsvc.status) : statusPillInfo(fsvc.serviceStatus);
+      const peakHeadline =
+        fsvc.maxPctPeak > fsvc.maxPctToday
+          ? `Today ${fsvc.maxPctToday.toFixed(1)}% · Peak ${fsvc.maxPctPeak.toFixed(1)}%`
+          : `Today ${fsvc.maxPctToday.toFixed(1)}% of Free Cap`;
+
+      const cardChildren = [
+        el("div", { className: "service-head" }, [
+          el("h3", { className: "service-title", textContent: fsvc.label }),
+          el("span", {
+            className: `pill ${pill.cls}`,
+            textContent: pill.text,
+            title: fsvc.serviceStatusDetail || fsvc.status,
+          }),
+        ]),
+        el("div", {
+          className: `service-cost tabular-nums ${fsvc.status === "exceeded" ? "text-danger" : fsvc.status === "critical" || fsvc.status === "warn" ? "text-warn" : ""}`,
+          textContent: peakHeadline,
+        }),
+      ];
+
+      if (fsvc.serviceStatusDetail && !isAvail) {
+        cardChildren.push(el("p", { className: "metric-note", textContent: fsvc.serviceStatusDetail }));
+      }
+
+      for (const m of fsvc.metrics) {
+        const displayPct = Math.max(m.pctToday, m.pctPeak);
+        const clamped = Math.min(100, Math.max(0, displayPct));
+        const progress = el("progress", {
+          className: `quota-progress quota-${m.status}`,
+          max: 100,
+          value: clamped,
+          "aria-label": `${m.label}: ${displayPct.toFixed(1)}% of Free limit`,
+        });
+
+        const labelNode = el("span", {}, [
+          m.label,
+          el("span", { className: "window-tag", textContent: windowLabel(m.window) }),
+        ]);
+        const valuePrefix = m.window === "day" || m.window === "invocation" ? "Today " : "";
+        const valueNode = el("span", {
+          className: `tabular-nums ${m.todayStatus === "exceeded" ? "text-danger" : m.todayStatus === "critical" || m.todayStatus === "warn" ? "text-warn" : "muted"}`,
+          textContent: `${valuePrefix}${fmtNum(m.todayUsed)} / ${fmtNum(m.limit)} ${m.unit} (${m.pctToday.toFixed(1)}%)`,
+        });
+
+        const rowNodes = [el("div", { className: "metric-line" }, [labelNode, valueNode]), progress];
+        if (m.cyclePeakUsed > m.todayUsed) {
+          rowNodes.push(
+            el("span", {
+              className: `metric-note tabular-nums ${m.peakStatus === "exceeded" ? "text-danger" : m.peakStatus === "critical" || m.peakStatus === "warn" ? "text-warn" : ""}`,
+              textContent: `Cycle peak: ${fmtNum(m.cyclePeakUsed)} ${m.unit}${m.cyclePeakDate ? ` on ${m.cyclePeakDate}` : ""} (${m.pctPeak.toFixed(1)}%)`,
+            }),
+          );
+        }
+        if (m.note) {
+          rowNodes.push(el("span", { className: "metric-note", textContent: m.note }));
+        }
+        cardChildren.push(el("div", { className: "metric-row" }, rowNodes));
+      }
+
+      host.append(el("article", { className: "service-card" }, cardChildren));
+    }
+    return;
+  }
 
   for (const id of order) {
     const svc = snapshot.services[id];
@@ -574,6 +793,16 @@ function renderExplorerTables(snapshot) {
         actionButtons.push(killBtn);
       }
 
+      const maxCpu = Number(w.maxCpuMs || 0);
+      const p99Cpu = Number(w.p99CpuMs || 0);
+      const cpuPeakText = maxCpu > 0 ? `${maxCpu.toFixed(1)} / ${p99Cpu.toFixed(1)} ms` : "—";
+      const cpuPeakCls =
+        maxCpu > 10
+          ? "tabular-nums text-danger"
+          : maxCpu >= 7
+            ? "tabular-nums text-warn"
+            : "tabular-nums muted";
+
       return {
         searchText: `${w.name} ${w.status} ${bindingTags.join(" ")} ${w.unstubbableReason || ""}`,
         cells: [
@@ -581,6 +810,7 @@ function renderExplorerTables(snapshot) {
           { node: workerStatusBadge(w.status), sortValue: w.status },
           { text: fmtNum(w.requests), sortValue: w.requests, className: "tabular-nums" },
           { text: `${fmtNum(w.cpuMs)} ms`, sortValue: w.cpuMs, className: "tabular-nums" },
+          { text: cpuPeakText, sortValue: maxCpu, className: cpuPeakCls },
           { node: renderChipList(bindingTags) },
           {
             node:
@@ -605,7 +835,8 @@ function renderExplorerTables(snapshot) {
         { label: "Script", sortable: true, type: "text" },
         { label: "Status", sortable: true, type: "text" },
         { label: "Requests", sortable: true, type: "number" },
-        { label: "CPU", sortable: true, type: "number" },
+        { label: "Total CPU", sortable: true, type: "number" },
+        { label: "Max / P99 CPU (Free 10ms)", sortable: true, type: "number" },
         { label: "Bindings", sortable: false },
         { label: "Actions", sortable: false },
       ],
@@ -1004,7 +1235,10 @@ function openRestoreDialog(preselectScript = null) {
   select.value = preselectScript && names.includes(preselectScript) ? preselectScript : "__ALL__";
 
   const budget = state.snapshot?.budget;
-  const aboveThreshold = budget && budget.totalOverageUsd >= budget.effectiveSoftKillUsd;
+  const aboveThreshold =
+    state.snapshot?.planMode !== "free" &&
+    budget &&
+    budget.totalOverageUsd >= budget.effectiveSoftKillUsd;
   document.getElementById("restore-threshold-warning").hidden = !aboveThreshold;
 
   updateRestoreTargetInfo();
@@ -1056,6 +1290,22 @@ async function handleForgetScript(scriptName) {
 function wireEvents() {
   installDialogLightDismissFallback();
   initTabs();
+
+  // Plan view mode switcher (Free Tier Quotas <-> Paid $5 Simulation)
+  for (const btn of document.querySelectorAll("[data-view-mode]")) {
+    btn.addEventListener("click", () => {
+      state.viewMode = btn.dataset.viewMode;
+      if (state.snapshot) {
+        renderHeaderAndBudget(state.snapshot);
+        renderServicesGrid(state.snapshot);
+        announce(
+          state.viewMode === "free"
+            ? "Switched view to Free Tier Quotas"
+            : "Switched view to Paid $5 Simulation",
+        );
+      }
+    });
+  }
 
   // Reset dialog returnValue on close (Modern Web Guidance)
   for (const dlg of document.querySelectorAll("dialog")) {
@@ -1120,11 +1370,19 @@ function wireEvents() {
       state.daily = historyRes.daily || [];
       state.auditLog = historyRes.auditLog || [];
       renderAll();
-      const count = (res.snapshot.lastActions || []).length;
-      showBanner(
-        `Dry-run check completed (stage: ${res.snapshot.budget.stage.toUpperCase()}, ${count} simulated action(s)).`,
-        "ok",
-      );
+      if (res.snapshot.planMode === "free" && res.snapshot.freeTier) {
+        const ft = res.snapshot.freeTier;
+        showBanner(
+          `Free-mode dry check completed (Today: ${ft.todayStatus.toUpperCase()}, Advisor: ${ft.upgradeAdvisor.verdict.replace("_", " ").toUpperCase()}).`,
+          ft.todayStatus === "ok" ? "ok" : "warn",
+        );
+      } else {
+        const count = (res.snapshot.lastActions || []).length;
+        showBanner(
+          `Dry-run check completed (stage: ${res.snapshot.budget.stage.toUpperCase()}, ${count} simulated action(s)).`,
+          "ok",
+        );
+      }
     } catch (err) {
       showBanner(`Dry check failed: ${err.message}`, "error");
     } finally {

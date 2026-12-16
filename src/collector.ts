@@ -22,16 +22,18 @@ const CORE_GRAPHQL_QUERY = `query(
   viewer {
     accounts(filter: { accountTag: $acc }) {
       workers: workersInvocationsAdaptive(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName }
+        dimensions { date scriptName }
         sum { requests cpuTimeUs }
+        max { cpuTime }
+        quantiles { cpuTimeP99 }
       }
       pages: pagesFunctionsInvocationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName }
+        dimensions { date scriptName }
         sum { requests }
         quantiles { cpuTimeP50 }
       }
       d1Ops: d1AnalyticsAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
-        dimensions { databaseId }
+        dimensions { date databaseId }
         sum { rowsRead rowsWritten }
       }
       d1Storage: d1StorageAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
@@ -39,7 +41,7 @@ const CORE_GRAPHQL_QUERY = `query(
         max { databaseSizeBytes }
       }
       kvOps: kvOperationsAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
-        dimensions { namespaceId actionType }
+        dimensions { date namespaceId actionType }
         sum { requests }
       }
       kvStorage: kvStorageAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
@@ -47,11 +49,11 @@ const CORE_GRAPHQL_QUERY = `query(
         max { byteCount }
       }
       doInvocations: durableObjectsInvocationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName namespaceId }
+        dimensions { date scriptName namespaceId }
         sum { requests }
       }
       doPeriodic: durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { namespaceId }
+        dimensions { date namespaceId }
         sum { activeTime rowsRead rowsWritten storageReadUnits storageWriteUnits storageDeletes }
       }
       doSqlStorage: durableObjectsSqlStorageGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
@@ -85,7 +87,7 @@ const QUEUES_GRAPHQL_QUERY = `query($acc: string!, $startTs: Time!, $endTs: Time
   viewer {
     accounts(filter: { accountTag: $acc }) {
       queues: queueMessageOperationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { queueId }
+        dimensions { date queueId }
         sum { billableOperations }
       }
     }
@@ -96,7 +98,7 @@ const WORKFLOWS_GRAPHQL_QUERY = `query($acc: string!, $startDate: Date!, $endDat
   viewer {
     accounts(filter: { accountTag: $acc }) {
       workflows: workflowsAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
-        dimensions { workflowName }
+        dimensions { date workflowName }
         count
         sum { stepCount }
       }
@@ -169,16 +171,18 @@ const R2_CLASS_B_ACTIONS = new Set([
 
 interface CoreAccountGraphQL extends Record<string, unknown> {
   workers?: Array<{
-    dimensions?: { scriptName?: string };
+    dimensions?: { date?: string; scriptName?: string };
     sum?: { requests?: number; cpuTimeUs?: number };
+    max?: { cpuTime?: number };
+    quantiles?: { cpuTimeP99?: number };
   }>;
   pages?: Array<{
-    dimensions?: { scriptName?: string; projectName?: string };
+    dimensions?: { date?: string; scriptName?: string; projectName?: string };
     sum?: { requests?: number };
     quantiles?: { cpuTimeP50?: number };
   }>;
   d1Ops?: Array<{
-    dimensions?: { databaseId?: string };
+    dimensions?: { date?: string; databaseId?: string };
     sum?: { rowsRead?: number; rowsWritten?: number };
   }>;
   d1Storage?: Array<{
@@ -186,7 +190,7 @@ interface CoreAccountGraphQL extends Record<string, unknown> {
     max?: { databaseSizeBytes?: number };
   }>;
   kvOps?: Array<{
-    dimensions?: { namespaceId?: string; actionType?: string };
+    dimensions?: { date?: string; namespaceId?: string; actionType?: string };
     sum?: { requests?: number };
   }>;
   kvStorage?: Array<{
@@ -194,11 +198,11 @@ interface CoreAccountGraphQL extends Record<string, unknown> {
     max?: { byteCount?: number };
   }>;
   doInvocations?: Array<{
-    dimensions?: { scriptName?: string; namespaceId?: string };
+    dimensions?: { date?: string; scriptName?: string; namespaceId?: string };
     sum?: { requests?: number };
   }>;
   doPeriodic?: Array<{
-    dimensions?: { namespaceId?: string; scriptName?: string };
+    dimensions?: { date?: string; namespaceId?: string; scriptName?: string };
     sum?: {
       activeTime?: number;
       rowsRead?: number;
@@ -231,14 +235,14 @@ interface R2AccountGraphQL extends Record<string, unknown> {
 
 interface QueuesAccountGraphQL extends Record<string, unknown> {
   queues?: Array<{
-    dimensions?: { queueId?: string; queueID?: string };
+    dimensions?: { date?: string; queueId?: string; queueID?: string };
     sum?: { billableOperations?: number };
   }>;
 }
 
 interface WorkflowsAccountGraphQL extends Record<string, unknown> {
   workflows?: Array<{
-    dimensions?: { workflowName?: string };
+    dimensions?: { date?: string; workflowName?: string };
     count?: number;
     sum?: { stepCount?: number; billableSteps?: number; steps?: number };
   }>;
@@ -440,34 +444,65 @@ export async function collectAccountUsage(
   for (const row of coreRes.workers ?? []) {
     const name = row.dimensions?.scriptName;
     if (!name) continue;
-    const prev = raw.workers.get(name) ?? { requests: 0, cpuTimeUs: 0 };
+    const reqs = row.sum?.requests ?? 0;
+    const cpuTimeUs = row.sum?.cpuTimeUs ?? 0;
+    const maxCpuUs = typeof row.max?.cpuTime === "number" ? row.max.cpuTime : 0;
+    const p99CpuUs = typeof row.quantiles?.cpuTimeP99 === "number" ? row.quantiles.cpuTimeP99 : 0;
+    const prev = raw.workers.get(name) ?? { requests: 0, cpuTimeUs: 0, maxCpuUs: 0, p99CpuUs: 0 };
     raw.workers.set(name, {
-      requests: prev.requests + (row.sum?.requests ?? 0),
-      cpuTimeUs: prev.cpuTimeUs + (row.sum?.cpuTimeUs ?? 0),
+      requests: prev.requests + reqs,
+      cpuTimeUs: prev.cpuTimeUs + cpuTimeUs,
+      maxCpuUs: Math.max(prev.maxCpuUs ?? 0, maxCpuUs),
+      p99CpuUs: Math.max(prev.p99CpuUs ?? 0, p99CpuUs),
     });
+    const date = row.dimensions?.date;
+    if (date) {
+      raw.daily.workersRequests.set(date, (raw.daily.workersRequests.get(date) ?? 0) + reqs);
+      if (maxCpuUs > 0) {
+        const prevPeak = raw.daily.workersMaxCpuUs.get(date);
+        if (!prevPeak || maxCpuUs > prevPeak.maxCpuUs) {
+          raw.daily.workersMaxCpuUs.set(date, { maxCpuUs, p99CpuUs, scriptName: name });
+        }
+      }
+    }
   }
 
   // Core: Pages Functions (NEVER add wallTime/duration to Workers CPU; store P50 ref only)
   for (const row of coreRes.pages ?? []) {
     const name = row.dimensions?.scriptName ?? row.dimensions?.projectName;
     if (!name) continue;
+    const reqs = row.sum?.requests ?? 0;
     const prev = raw.pages.get(name) ?? { requests: 0, cpuTimeP50Ms: null };
     const p50 = typeof row.quantiles?.cpuTimeP50 === "number" ? row.quantiles.cpuTimeP50 : prev.cpuTimeP50Ms;
     raw.pages.set(name, {
-      requests: prev.requests + (row.sum?.requests ?? 0),
+      requests: prev.requests + reqs,
       cpuTimeP50Ms: p50,
     });
+    const date = row.dimensions?.date;
+    if (date) {
+      raw.daily.pagesRequests.set(date, (raw.daily.pagesRequests.get(date) ?? 0) + reqs);
+    }
   }
 
   // Core: D1 ops + daily peak storage
   for (const row of coreRes.d1Ops ?? []) {
     const id = row.dimensions?.databaseId;
     if (!id) continue;
+    const rowsRead = row.sum?.rowsRead ?? 0;
+    const rowsWritten = row.sum?.rowsWritten ?? 0;
     const prev = raw.d1Ops.get(id) ?? { rowsRead: 0, rowsWritten: 0 };
     raw.d1Ops.set(id, {
-      rowsRead: prev.rowsRead + (row.sum?.rowsRead ?? 0),
-      rowsWritten: prev.rowsWritten + (row.sum?.rowsWritten ?? 0),
+      rowsRead: prev.rowsRead + rowsRead,
+      rowsWritten: prev.rowsWritten + rowsWritten,
     });
+    const date = row.dimensions?.date;
+    if (date) {
+      const dPrev = raw.daily.d1.get(date) ?? { rowsRead: 0, rowsWritten: 0 };
+      raw.daily.d1.set(date, {
+        rowsRead: dPrev.rowsRead + rowsRead,
+        rowsWritten: dPrev.rowsWritten + rowsWritten,
+      });
+    }
   }
   for (const row of coreRes.d1Storage ?? []) {
     const id = row.dimensions?.databaseId;
@@ -491,6 +526,15 @@ export async function collectAccountUsage(
     else if (action === "delete") prev.deletes += count;
     else if (action === "list") prev.lists += count;
     raw.kvOps.set(id, prev);
+    const date = row.dimensions?.date;
+    if (date) {
+      const dPrev = raw.daily.kv.get(date) ?? { reads: 0, writes: 0, deletes: 0, lists: 0 };
+      if (action === "read") dPrev.reads += count;
+      else if (action === "write") dPrev.writes += count;
+      else if (action === "delete") dPrev.deletes += count;
+      else if (action === "list") dPrev.lists += count;
+      raw.daily.kv.set(date, dPrev);
+    }
   }
   for (const row of coreRes.kvStorage ?? []) {
     const rawId = row.dimensions?.namespaceId;
@@ -523,6 +567,14 @@ export async function collectAccountUsage(
     }
     return entry;
   };
+  const ensureDailyDo = (date: string) => {
+    let entry = raw.daily.do.get(date);
+    if (!entry) {
+      entry = { requests: 0, activeTimeUs: 0, sqliteRowsRead: 0, sqliteRowsWritten: 0 };
+      raw.daily.do.set(date, entry);
+    }
+    return entry;
+  };
   for (const row of coreRes.doInvocations ?? []) {
     const rawNsId = row.dimensions?.namespaceId;
     const normNsId = rawNsId ? normalizeId(rawNsId) : undefined;
@@ -530,9 +582,14 @@ export async function collectAccountUsage(
     if (normNsId && row.dimensions?.scriptName && !nsIdToScript.has(normNsId)) {
       nsIdToScript.set(normNsId, row.dimensions.scriptName);
     }
+    const reqs = row.sum?.requests ?? 0;
+    const date = row.dimensions?.date;
+    if (date) {
+      ensureDailyDo(date).requests += reqs;
+    }
     if (!scriptName) continue;
     const entry = ensureDo(scriptName);
-    entry.requests += row.sum?.requests ?? 0;
+    entry.requests += reqs;
   }
   for (const row of coreRes.doPeriodic ?? []) {
     const rawNsId = row.dimensions?.namespaceId;
@@ -541,11 +598,21 @@ export async function collectAccountUsage(
       row.dimensions?.scriptName ??
       (normNsId ? nsIdToScript.get(normNsId) : undefined) ??
       normNsId;
+    const activeTime = row.sum?.activeTime ?? 0;
+    const rowsRead = row.sum?.rowsRead ?? 0;
+    const rowsWritten = row.sum?.rowsWritten ?? 0;
+    const date = row.dimensions?.date;
+    if (date) {
+      const dEntry = ensureDailyDo(date);
+      dEntry.activeTimeUs += activeTime;
+      dEntry.sqliteRowsRead += rowsRead;
+      dEntry.sqliteRowsWritten += rowsWritten;
+    }
     if (!scriptName) continue;
     const entry = ensureDo(scriptName);
-    entry.activeTimeUs += row.sum?.activeTime ?? 0;
-    entry.sqliteRowsRead += row.sum?.rowsRead ?? 0;
-    entry.sqliteRowsWritten += row.sum?.rowsWritten ?? 0;
+    entry.activeTimeUs += activeTime;
+    entry.sqliteRowsRead += rowsRead;
+    entry.sqliteRowsWritten += rowsWritten;
     entry.legacyReads += row.sum?.storageReadUnits ?? 0;
     entry.legacyWrites += row.sum?.storageWriteUnits ?? 0;
     entry.legacyDeletes += row.sum?.storageDeletes ?? 0;
@@ -611,10 +678,15 @@ export async function collectAccountUsage(
     for (const row of queuesGqlRes.data.queues ?? []) {
       const queueId = row.dimensions?.queueId ?? row.dimensions?.queueID;
       if (!queueId) continue;
+      const ops = row.sum?.billableOperations ?? 0;
       const qName = queuesById.get(queueId)?.queue_name ?? queueId;
       const prev = raw.queuesOps.get(queueId) ?? { name: qName, ops: 0 };
-      prev.ops += row.sum?.billableOperations ?? 0;
+      prev.ops += ops;
       raw.queuesOps.set(queueId, prev);
+      const date = row.dimensions?.date;
+      if (date) {
+        raw.daily.queuesOps.set(date, (raw.daily.queuesOps.get(date) ?? 0) + ops);
+      }
     }
   } else {
     classifySoftSkip(raw, "queues", queuesGqlRes.err, "Queues not enabled or no queue activity.");
@@ -627,6 +699,10 @@ export async function collectAccountUsage(
       if (!wfName) continue;
       const steps = row.sum?.stepCount ?? row.sum?.billableSteps ?? row.sum?.steps ?? row.count ?? 0;
       raw.workflowsSteps.set(wfName, (raw.workflowsSteps.get(wfName) ?? 0) + steps);
+      const date = row.dimensions?.date;
+      if (date) {
+        raw.daily.workflowsSteps.set(date, (raw.daily.workflowsSteps.get(date) ?? 0) + steps);
+      }
     }
   } else {
     classifySoftSkip(raw, "workflows", workflowsGqlRes.err, "Workflows not enabled.");
@@ -692,6 +768,13 @@ export async function collectAccountUsage(
           serviceBytesSum += b;
           if (svc) {
             raw.observabilityByService.set(svc, (raw.observabilityByService.get(svc) ?? 0) + b);
+          }
+          const binDate = typeof item.bin === "string" ? item.bin.slice(0, 10) : "";
+          if (/^\d{4}-\d{2}-\d{2}$/.test(binDate)) {
+            raw.daily.observabilityBytes.set(
+              binDate,
+              (raw.daily.observabilityBytes.get(binDate) ?? 0) + b,
+            );
           }
         }
       }

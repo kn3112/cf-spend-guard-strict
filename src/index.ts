@@ -182,10 +182,26 @@ async function handleProtectedApi(request: Request, url: URL, env: Env): Promise
       getLastSnapshot(env.GUARD_KV),
       listKilledRecords(env.GUARD_KV),
     ]);
+    const planMode =
+      snapshot?.planMode ??
+      ((env.PLAN_MODE ?? "").trim().toLowerCase() === "free" ? "free" : "paid");
+    const ft = snapshot?.freeTier;
     return jsonResponse({
       capturedAt: snapshot?.capturedAt ?? null,
+      planMode,
       period: snapshot?.period ?? null,
       budget: snapshot?.budget ?? null,
+      freeTierSummary: ft
+        ? {
+            todayDate: ft.todayDate,
+            todayStatus: ft.todayStatus,
+            cycleStatus: ft.cycleStatus,
+            maxPctToday: ft.maxPctToday,
+            maxPctCyclePeak: ft.maxPctCyclePeak,
+            verdict: ft.upgradeAdvisor.verdict,
+            estimatedPaidMonthlyUsd: ft.upgradeAdvisor.estimatedPaidMonthlyUsd,
+          }
+        : null,
       killedCount: killedMap.size,
       killed: [...killedMap.keys()],
     });
@@ -356,6 +372,7 @@ async function handleProtectedApi(request: Request, url: URL, env: Env): Promise
     let warning: string | undefined;
     let warningDetail: string | undefined;
     if (
+      config.planMode === "paid" &&
       snapshot &&
       snapshot.period.periodKey === currentPeriodKey &&
       snapshot.budget.totalOverageUsd >= effectiveSoftKill &&
@@ -566,7 +583,10 @@ export default {
       console.log(
         JSON.stringify({
           message: "spend guard cron completed",
+          planMode: snapshot.planMode,
           stage: snapshot.budget.stage,
+          freeTodayStatus: snapshot.freeTier?.todayStatus ?? null,
+          upgradeVerdict: snapshot.freeTier?.upgradeAdvisor.verdict ?? null,
           totalOverageUsd: snapshot.budget.totalOverageUsd,
           totalEstimatedUsd: snapshot.budget.totalEstimatedUsd,
           actionsCount: snapshot.lastActions.length,

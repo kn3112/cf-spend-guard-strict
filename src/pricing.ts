@@ -15,6 +15,33 @@ export interface DailyPeakPoint {
 export interface WorkerRawUsage {
   requests: number;
   cpuTimeUs: number;
+  maxCpuUs?: number;
+  p99CpuUs?: number;
+}
+
+export interface DailyWorkerCpuPeak {
+  maxCpuUs: number;
+  p99CpuUs: number;
+  scriptName: string;
+}
+
+export interface DailyDoRawOps {
+  requests: number;
+  activeTimeUs: number;
+  sqliteRowsRead: number;
+  sqliteRowsWritten: number;
+}
+
+export interface DailyRawUsage {
+  workersRequests: Map<string, number>;
+  workersMaxCpuUs: Map<string, DailyWorkerCpuPeak>;
+  pagesRequests: Map<string, number>;
+  d1: Map<string, D1RawOps>;
+  kv: Map<string, KvRawOps>;
+  do: Map<string, DailyDoRawOps>;
+  queuesOps: Map<string, number>;
+  workflowsSteps: Map<string, number>;
+  observabilityBytes: Map<string, number>;
 }
 
 export interface PagesRawUsage {
@@ -96,6 +123,7 @@ export interface RawUsageData {
   observabilityIngestedGB: number;
   observabilityByService: Map<string, number>;
   buildsMinutes: number;
+  daily: DailyRawUsage;
 }
 
 export function createEmptyRawUsage(): RawUsageData {
@@ -123,6 +151,17 @@ export function createEmptyRawUsage(): RawUsageData {
     observabilityIngestedGB: 0,
     observabilityByService: new Map<string, number>(),
     buildsMinutes: 0,
+    daily: {
+      workersRequests: new Map<string, number>(),
+      workersMaxCpuUs: new Map<string, DailyWorkerCpuPeak>(),
+      pagesRequests: new Map<string, number>(),
+      d1: new Map<string, D1RawOps>(),
+      kv: new Map<string, KvRawOps>(),
+      do: new Map<string, DailyDoRawOps>(),
+      queuesOps: new Map<string, number>(),
+      workflowsSteps: new Map<string, number>(),
+      observabilityBytes: new Map<string, number>(),
+    },
   };
 }
 

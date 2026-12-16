@@ -1,7 +1,8 @@
-import { formatStageAlert, sendAlert } from "./alerts";
+import { formatFreeTierAlert, formatStageAlert, sendAlert } from "./alerts";
 import type { CfDoNamespace, CfQueueSummary } from "./cloudflare-api";
 import { collectAccountUsage } from "./collector";
 import { getBillingPeriod, inScope, normalizeId, validateConfig, type GuardConfig } from "./config";
+import { evaluateFreeTier } from "./free-tier";
 import { detectRedeployedDrifts, killScript, listKilledRecords } from "./kill-switch";
 import {
   PRICING_RATES,
@@ -26,6 +27,7 @@ import type {
   D1InventoryRow,
   DailyHistoryPoint,
   DoInventoryRow,
+  FreeQuotaStatus,
   GuardStage,
   KilledRecord,
   KvInventoryRow,
@@ -616,7 +618,7 @@ function buildInventories(params: {
   }
 
   const workers: WorkerInventoryRow[] = scripts.map((s) => {
-    const usage = raw.workers.get(s.name) ?? { requests: 0, cpuTimeUs: 0 };
+    const usage = raw.workers.get(s.name) ?? { requests: 0, cpuTimeUs: 0, maxCpuUs: 0, p99CpuUs: 0 };
     const obsBytes = raw.observabilityByService.get(s.name) ?? 0;
     const killedRec = killedMap.get(s.name) ?? null;
     const status = classifyWorkerStatus(s, config, exemptScripts, killedRec, driftedScripts);
@@ -624,6 +626,8 @@ function buildInventories(params: {
       name: s.name,
       requests: usage.requests,
       cpuMs: Math.round((usage.cpuTimeUs / 1_000) * 100) / 100,
+      maxCpuMs: Math.round(((usage.maxCpuUs ?? 0) / 1_000) * 100) / 100,
+      p99CpuMs: Math.round(((usage.p99CpuUs ?? 0) / 1_000) * 100) / 100,
       observabilityBytes: obsBytes,
       inScope: inScope(config, s.name),
       status,
@@ -780,16 +784,30 @@ function buildInventories(params: {
   return { workers, d1, kv, durableObjects, pages, otherServices };
 }
 
+const FREE_STATUS_RANK: Record<FreeQuotaStatus, number> = {
+  ok: 0,
+  warn: 1,
+  critical: 2,
+  exceeded: 3,
+};
+
 function dedupeAuditEvents(existing: AuditEvent[], candidateEvents: AuditEvent[]): AuditEvent[] {
   const recent = existing.slice(0, 30);
-  const repeatableTypes = new Set(["stage_warn", "unstubbable_warning"]);
+  const repeatableTypes = new Set([
+    "stage_warn",
+    "unstubbable_warning",
+    "free_quota_warn",
+    "free_quota_crit",
+  ]);
   return candidateEvents.filter((evt) => {
     if (!repeatableTypes.has(evt.type)) return true;
+    const evtDay = evt.at.slice(0, 10);
     return !recent.some(
       (prev) =>
         prev.type === evt.type &&
         prev.stage === evt.stage &&
-        prev.script === evt.script,
+        prev.script === evt.script &&
+        (evt.type.startsWith("free_quota_") ? prev.at.slice(0, 10) === evtDay : true),
     );
   });
 }
@@ -808,6 +826,7 @@ export async function evaluateSpendGuard(
   const config = validateConfig(env);
   const now = options.now ?? new Date();
   const capturedAt = now.toISOString();
+  const todayDate = capturedAt.slice(0, 10);
   const period = getBillingPeriod(now, config.billingDay);
   const adHocDryRun = options.dryRunOverride === true;
   const effectiveDryRun = options.dryRunOverride ?? config.dryRun;
@@ -815,14 +834,22 @@ export async function evaluateSpendGuard(
   const [override, killedMap, prevMetrics, previousSnapshot, collected] = await Promise.all([
     getCycleOverride(env.GUARD_KV, period.periodKey),
     listKilledRecords(env.GUARD_KV),
-    getPrevMetrics(env.GUARD_KV),
-    options.readOnly ? getLastSnapshot(env.GUARD_KV) : Promise.resolve(null),
+    config.planMode === "paid" ? getPrevMetrics(env.GUARD_KV) : Promise.resolve(null),
+    getLastSnapshot(env.GUARD_KV),
     collectAccountUsage(env, config, period),
   ]);
 
   const pricing = calculatePricing(collected.raw, {
     daysInCycle: period.daysInCycle,
     r2StandardStorageRate: config.r2StandardStorageRate,
+  });
+
+  const freeTier = evaluateFreeTier(collected.raw, pricing, {
+    todayDate,
+    warnPct: config.freeWarnPct,
+    critPct: config.freeCritPct,
+    basePlanUsd: config.basePlanUsd,
+    kvWriteIntervalMinutes: config.freeSnapshotWriteIntervalMinutes,
   });
 
   const stage = determineStage(pricing.totalOverageUsd, config, override);
@@ -834,264 +861,108 @@ export async function evaluateSpendGuard(
   const actions: ActionRecord[] = [];
   const auditEvents: AuditEvent[] = [];
   const driftedUnderLimit = new Set<string>();
+  let wroteNewAudit = false;
 
   if (!options.readOnly) {
-    // Detect any KILLED:* script that CI redeployed over the stub (do not persist during ad-hoc dry run!)
-    const drifts = await detectRedeployedDrifts(env, killedMap, { persist: !adHocDryRun });
-
-    if (stage === "ok" || stage === "warn") {
-      for (const drift of drifts) {
-        driftedUnderLimit.add(drift.script);
-        actions.push({
-          script: drift.script,
-          action: "ci_redeployed_under_limit",
-          reason: `CI redeployed while spend is in stage "${stage}" — keeping live`,
-        });
-        // Only write audit entry when drift is newly observed (prevents 5-minute audit flooding)
-        if (!adHocDryRun && drift.isNewDrift) {
-          auditEvents.push({
-            id: crypto.randomUUID(),
-            at: capturedAt,
-            type: "ci_redeployed_under_limit",
-            stage,
-            script: drift.script,
-            actor: options.actor,
-            summary: `${drift.script} was redeployed by CI while under kill threshold (no re-kill).`,
-          });
-        }
-      }
-
-      if (stage === "warn" && !adHocDryRun) {
-        auditEvents.push({
-          id: crypto.randomUUID(),
-          at: capturedAt,
-          type: "stage_warn",
-          stage,
-          actor: options.actor,
-          summary: `Spend reached WARN stage ($${pricing.totalOverageUsd.toFixed(4)} overage).`,
-        });
-        const alertCategory = effectiveDryRun ? "dry_run" : "warn";
-        const alertMsg = formatStageAlert({
-          accountId: config.accountId,
-          stage,
-          basePlanUsd: config.basePlanUsd,
-          totalOverageUsd: pricing.totalOverageUsd,
-          effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
-          dryRun: effectiveDryRun,
-          services: Object.values(pricing.services),
-          topResources: pricing.topResources,
-          actions,
-        });
-        await sendAlert(env, alertCategory, `${period.periodKey}:${alertCategory}:warn`, alertMsg);
-      }
-    } else {
-      // Stage soft_kill or hard_kill:
-      // 1) Immediately re-kill any CI-redeployed script (unless exempt/deleted) & retry failed/pending records
-      const toRekillOrRetry = new Set<string>();
-      for (const drift of drifts) {
-        if (scriptMap.has(drift.script) && !exemptSet.has(drift.script) && inScope(config, drift.script)) {
-          toRekillOrRetry.add(drift.script);
-        }
-      }
-      for (const [name, rec] of killedMap.entries()) {
-        if (
-          scriptMap.has(name) &&
-          (rec.status === "failed" || rec.status === "pending") &&
-          !exemptSet.has(name) &&
-          inScope(config, name)
-        ) {
-          toRekillOrRetry.add(name);
-        }
-      }
-
-      for (const scriptName of toRekillOrRetry) {
-        const info = scriptMap.get(scriptName);
-        if (effectiveDryRun) {
+    if (config.planMode === "free") {
+      // Free mode: NEVER auto-stub Workers (Cloudflare Free enforces hard limits instead of billing overage).
+      // Still observe drifts on any manually stubbed Workers without re-killing.
+      if (killedMap.size > 0) {
+        const drifts = await detectRedeployedDrifts(env, killedMap, { persist: !adHocDryRun });
+        for (const drift of drifts) {
+          driftedUnderLimit.add(drift.script);
           actions.push({
-            script: scriptName,
-            action: "dry_run",
-            reason: `Would re-kill CI-redeployed/failed Worker during ${stage}`,
+            script: drift.script,
+            action: "ci_redeployed_under_limit",
+            reason: "CI redeployed while in PLAN_MODE=free — keeping live",
           });
-          continue;
-        }
-        const res = await killScript(
-          env,
-          config,
-          scriptName,
-          `Re-kill during ${stage} (overage $${pricing.totalOverageUsd.toFixed(4)})`,
-          { scriptInfo: info, stage: "rekill" },
-        );
-        actions.push(res);
-        auditEvents.push({
-          id: crypto.randomUUID(),
-          at: new Date().toISOString(),
-          type: "rekill",
-          stage,
-          script: scriptName,
-          actor: options.actor,
-          summary: `Re-kill ${scriptName}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
-        });
-      }
-
-      // 2) Stage-specific targeting
-      if (stage === "soft_kill") {
-        const selection = selectSoftKillTargets({
-          config,
-          raw: collected.raw,
-          pricing,
-          prevMetrics,
-          periodKey: period.periodKey,
-          scripts: collected.scripts,
-          killedMap,
-          exemptScripts: exemptSet,
-          queuesById: collected.queuesById,
-        });
-
-        for (const warn of selection.unstubbableWarnings) {
-          actions.push(warn);
-          if (!adHocDryRun) {
+          if (!adHocDryRun && drift.isNewDrift) {
             auditEvents.push({
               id: crypto.randomUUID(),
               at: capturedAt,
-              type: "unstubbable_warning",
-              stage,
-              script: warn.script,
+              type: "ci_redeployed_under_limit",
+              script: drift.script,
               actor: options.actor,
-              summary: `${warn.script}: ${warn.reason}`,
+              summary: `${drift.script} was redeployed by CI while in PLAN_MODE=free (no auto re-kill).`,
             });
           }
-        }
-
-        for (const target of selection.targets) {
-          if (toRekillOrRetry.has(target.script.name)) continue;
-          const reason = target.reasons.join("; ");
-          if (effectiveDryRun) {
-            actions.push({
-              script: target.script.name,
-              action: "dry_run",
-              reason: `Stage soft_kill candidate: ${reason}`,
-            });
-            if (!adHocDryRun) {
-              auditEvents.push({
-                id: crypto.randomUUID(),
-                at: capturedAt,
-                type: "dry_run",
-                stage,
-                script: target.script.name,
-                actor: options.actor,
-                summary: `[DRY-RUN] Would stub ${target.script.name}: ${reason}`,
-              });
-            }
-            continue;
-          }
-          const res = await killScript(env, config, target.script.name, reason, {
-            scriptInfo: target.script,
-            stage: "soft_kill",
-          });
-          actions.push(res);
-          auditEvents.push({
-            id: crypto.randomUUID(),
-            at: new Date().toISOString(),
-            type: "soft_kill",
-            stage,
-            script: target.script.name,
-            actor: options.actor,
-            summary: `Soft-kill ${target.script.name}: ${res.action} (${reason})`,
-          });
-        }
-      } else {
-        // hard_kill: stub ALL stubbable in-scope Workers excluding SELF_SCRIPT_NAME & exemptScripts
-        const hardReason = `Stage hard_kill: overage $${pricing.totalOverageUsd.toFixed(4)} >= $${(config.hardKillOverageUsd + extraUsd).toFixed(2)}`;
-        for (const s of collected.scripts) {
-          if (s.name === config.selfScriptName) continue;
-          if (exemptSet.has(s.name)) {
-            actions.push({
-              script: s.name,
-              action: "skipped",
-              reason: "Exempt via CYCLE_OVERRIDE",
-            });
-            continue;
-          }
-          if (!inScope(config, s.name)) {
-            actions.push({
-              script: s.name,
-              action: "skipped",
-              reason: "Out of GUARD_SCOPE",
-            });
-            continue;
-          }
-          if (s.unstubbableReason !== null) {
-            actions.push({
-              script: s.name,
-              action: "unstubbable",
-              reason: hardReason,
-              detail: s.unstubbableReason,
-            });
-            if (!adHocDryRun) {
-              auditEvents.push({
-                id: crypto.randomUUID(),
-                at: capturedAt,
-                type: "unstubbable_warning",
-                stage,
-                script: s.name,
-                actor: options.actor,
-                summary: `Cannot stub ${s.name} during hard_kill: ${s.unstubbableReason}`,
-              });
-            }
-            continue;
-          }
-          if (toRekillOrRetry.has(s.name)) continue;
-          const existing = killedMap.get(s.name);
-          if (existing && existing.status === "killed") continue;
-
-          if (effectiveDryRun) {
-            actions.push({
-              script: s.name,
-              action: "dry_run",
-              reason: `Would hard-kill: ${hardReason}`,
-            });
-            if (!adHocDryRun) {
-              auditEvents.push({
-                id: crypto.randomUUID(),
-                at: capturedAt,
-                type: "dry_run",
-                stage,
-                script: s.name,
-                actor: options.actor,
-                summary: `[DRY-RUN] Would hard-kill ${s.name}`,
-              });
-            }
-            continue;
-          }
-
-          const res = await killScript(env, config, s.name, hardReason, {
-            scriptInfo: s,
-            stage: "hard_kill",
-          });
-          actions.push(res);
-          auditEvents.push({
-            id: crypto.randomUUID(),
-            at: new Date().toISOString(),
-            type: "hard_kill",
-            stage,
-            script: s.name,
-            actor: options.actor,
-            summary: `Hard-kill ${s.name}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
-          });
         }
       }
 
-      // Send alerts for killed / rekilled / dry_run / unstubbable / error actions (skip on ad-hoc API dry-run!)
-      if (!adHocDryRun) {
-        const alertable = actions.filter((a) =>
-          ["killed", "rekilled", "dry_run", "unstubbable", "error"].includes(a.action),
-        );
-        if (alertable.length > 0) {
-          const category = effectiveDryRun ? "dry_run" : stage;
-          const sig = `${period.periodKey}:${category}:${alertable
-            .map((a) => `${a.script}:${a.action}`)
-            .sort()
-            .join(",")}`;
+      if (!adHocDryRun && freeTier.todayStatus !== "ok") {
+        const isWarn = freeTier.todayStatus === "warn";
+        const auditType = isWarn ? "free_quota_warn" : "free_quota_crit";
+        const topMetricSummary = freeTier.upgradeAdvisor.reasons
+          .slice(0, 3)
+          .map((r) => `${r.metric} (${r.pct.toFixed(1)}%)`)
+          .join(", ");
+        auditEvents.push({
+          id: crypto.randomUUID(),
+          at: capturedAt,
+          type: auditType,
+          actor: options.actor,
+          summary: `Free tier ${freeTier.todayStatus.toUpperCase()} (${todayDate} UTC): ${topMetricSummary || `${freeTier.maxPctToday.toFixed(1)}%`}`,
+        });
+
+        const alertCategory = effectiveDryRun ? "dry_run" : isWarn ? "free_warn" : "free_crit";
+        const breachingKeys = freeTier.upgradeAdvisor.reasons
+          .filter((r) => r.severity !== "warn" || isWarn)
+          .map((r) => r.metricKey)
+          .sort()
+          .join(",");
+        const sig = `${todayDate}:${alertCategory}:${freeTier.todayStatus}:${breachingKeys}`;
+        const alertMsg = formatFreeTierAlert({
+          accountId: config.accountId,
+          freeTier,
+          dryRun: effectiveDryRun,
+        });
+        await sendAlert(env, alertCategory, sig, alertMsg);
+      }
+
+      if (!adHocDryRun && auditEvents.length > 0) {
+        const existingAudit = await getAuditLog(env.GUARD_KV);
+        const dedupedAudit = dedupeAuditEvents(existingAudit, auditEvents);
+        if (dedupedAudit.length > 0) {
+          await appendAuditEvents(env.GUARD_KV, dedupedAudit);
+          wroteNewAudit = true;
+        }
+      }
+    } else {
+      // Paid mode: Detect any KILLED:* script that CI redeployed over the stub (do not persist during ad-hoc dry run!)
+      const drifts = await detectRedeployedDrifts(env, killedMap, { persist: !adHocDryRun });
+
+      if (stage === "ok" || stage === "warn") {
+        for (const drift of drifts) {
+          driftedUnderLimit.add(drift.script);
+          actions.push({
+            script: drift.script,
+            action: "ci_redeployed_under_limit",
+            reason: `CI redeployed while spend is in stage "${stage}" — keeping live`,
+          });
+          // Only write audit entry when drift is newly observed (prevents 5-minute audit flooding)
+          if (!adHocDryRun && drift.isNewDrift) {
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: capturedAt,
+              type: "ci_redeployed_under_limit",
+              stage,
+              script: drift.script,
+              actor: options.actor,
+              summary: `${drift.script} was redeployed by CI while under kill threshold (no re-kill).`,
+            });
+          }
+        }
+
+        if (stage === "warn" && !adHocDryRun) {
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: capturedAt,
+            type: "stage_warn",
+            stage,
+            actor: options.actor,
+            summary: `Spend reached WARN stage ($${pricing.totalOverageUsd.toFixed(4)} overage).`,
+          });
+          const alertCategory = effectiveDryRun ? "dry_run" : "warn";
           const alertMsg = formatStageAlert({
             accountId: config.accountId,
             stage,
@@ -1101,26 +972,249 @@ export async function evaluateSpendGuard(
             dryRun: effectiveDryRun,
             services: Object.values(pricing.services),
             topResources: pricing.topResources,
-            actions: alertable,
+            actions,
           });
-          await sendAlert(env, category, sig, alertMsg);
+          await sendAlert(env, alertCategory, `${period.periodKey}:${alertCategory}:warn`, alertMsg);
+        }
+      } else {
+        // Stage soft_kill or hard_kill:
+        // 1) Immediately re-kill any CI-redeployed script (unless exempt/deleted) & retry failed/pending records
+        const toRekillOrRetry = new Set<string>();
+        for (const drift of drifts) {
+          if (scriptMap.has(drift.script) && !exemptSet.has(drift.script) && inScope(config, drift.script)) {
+            toRekillOrRetry.add(drift.script);
+          }
+        }
+        for (const [name, rec] of killedMap.entries()) {
+          if (
+            scriptMap.has(name) &&
+            (rec.status === "failed" || rec.status === "pending") &&
+            !exemptSet.has(name) &&
+            inScope(config, name)
+          ) {
+            toRekillOrRetry.add(name);
+          }
+        }
+
+        for (const scriptName of toRekillOrRetry) {
+          const info = scriptMap.get(scriptName);
+          if (effectiveDryRun) {
+            actions.push({
+              script: scriptName,
+              action: "dry_run",
+              reason: `Would re-kill CI-redeployed/failed Worker during ${stage}`,
+            });
+            continue;
+          }
+          const res = await killScript(
+            env,
+            config,
+            scriptName,
+            `Re-kill during ${stage} (overage $${pricing.totalOverageUsd.toFixed(4)})`,
+            { scriptInfo: info, stage: "rekill" },
+          );
+          actions.push(res);
+          auditEvents.push({
+            id: crypto.randomUUID(),
+            at: new Date().toISOString(),
+            type: "rekill",
+            stage,
+            script: scriptName,
+            actor: options.actor,
+            summary: `Re-kill ${scriptName}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
+          });
+        }
+
+        // 2) Stage-specific targeting
+        if (stage === "soft_kill") {
+          const selection = selectSoftKillTargets({
+            config,
+            raw: collected.raw,
+            pricing,
+            prevMetrics,
+            periodKey: period.periodKey,
+            scripts: collected.scripts,
+            killedMap,
+            exemptScripts: exemptSet,
+            queuesById: collected.queuesById,
+          });
+
+          for (const warn of selection.unstubbableWarnings) {
+            actions.push(warn);
+            if (!adHocDryRun) {
+              auditEvents.push({
+                id: crypto.randomUUID(),
+                at: capturedAt,
+                type: "unstubbable_warning",
+                stage,
+                script: warn.script,
+                actor: options.actor,
+                summary: `${warn.script}: ${warn.reason}`,
+              });
+            }
+          }
+
+          for (const target of selection.targets) {
+            if (toRekillOrRetry.has(target.script.name)) continue;
+            const reason = target.reasons.join("; ");
+            if (effectiveDryRun) {
+              actions.push({
+                script: target.script.name,
+                action: "dry_run",
+                reason: `Stage soft_kill candidate: ${reason}`,
+              });
+              if (!adHocDryRun) {
+                auditEvents.push({
+                  id: crypto.randomUUID(),
+                  at: capturedAt,
+                  type: "dry_run",
+                  stage,
+                  script: target.script.name,
+                  actor: options.actor,
+                  summary: `[DRY-RUN] Would stub ${target.script.name}: ${reason}`,
+                });
+              }
+              continue;
+            }
+            const res = await killScript(env, config, target.script.name, reason, {
+              scriptInfo: target.script,
+              stage: "soft_kill",
+            });
+            actions.push(res);
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: new Date().toISOString(),
+              type: "soft_kill",
+              stage,
+              script: target.script.name,
+              actor: options.actor,
+              summary: `Soft-kill ${target.script.name}: ${res.action} (${reason})`,
+            });
+          }
+        } else {
+          // hard_kill: stub ALL stubbable in-scope Workers excluding SELF_SCRIPT_NAME & exemptScripts
+          const hardReason = `Stage hard_kill: overage $${pricing.totalOverageUsd.toFixed(4)} >= $${(config.hardKillOverageUsd + extraUsd).toFixed(2)}`;
+          for (const s of collected.scripts) {
+            if (s.name === config.selfScriptName) continue;
+            if (exemptSet.has(s.name)) {
+              actions.push({
+                script: s.name,
+                action: "skipped",
+                reason: "Exempt via CYCLE_OVERRIDE",
+              });
+              continue;
+            }
+            if (!inScope(config, s.name)) {
+              actions.push({
+                script: s.name,
+                action: "skipped",
+                reason: "Out of GUARD_SCOPE",
+              });
+              continue;
+            }
+            if (s.unstubbableReason !== null) {
+              actions.push({
+                script: s.name,
+                action: "unstubbable",
+                reason: hardReason,
+                detail: s.unstubbableReason,
+              });
+              if (!adHocDryRun) {
+                auditEvents.push({
+                  id: crypto.randomUUID(),
+                  at: capturedAt,
+                  type: "unstubbable_warning",
+                  stage,
+                  script: s.name,
+                  actor: options.actor,
+                  summary: `Cannot stub ${s.name} during hard_kill: ${s.unstubbableReason}`,
+                });
+              }
+              continue;
+            }
+            if (toRekillOrRetry.has(s.name)) continue;
+            const existing = killedMap.get(s.name);
+            if (existing && existing.status === "killed") continue;
+
+            if (effectiveDryRun) {
+              actions.push({
+                script: s.name,
+                action: "dry_run",
+                reason: `Would hard-kill: ${hardReason}`,
+              });
+              if (!adHocDryRun) {
+                auditEvents.push({
+                  id: crypto.randomUUID(),
+                  at: capturedAt,
+                  type: "dry_run",
+                  stage,
+                  script: s.name,
+                  actor: options.actor,
+                  summary: `[DRY-RUN] Would hard-kill ${s.name}`,
+                });
+              }
+              continue;
+            }
+
+            const res = await killScript(env, config, s.name, hardReason, {
+              scriptInfo: s,
+              stage: "hard_kill",
+            });
+            actions.push(res);
+            auditEvents.push({
+              id: crypto.randomUUID(),
+              at: new Date().toISOString(),
+              type: "hard_kill",
+              stage,
+              script: s.name,
+              actor: options.actor,
+              summary: `Hard-kill ${s.name}: ${res.action}${res.detail ? ` (${res.detail})` : ""}`,
+            });
+          }
+        }
+
+        // Send alerts for killed / rekilled / dry_run / unstubbable / error actions (skip on ad-hoc API dry-run!)
+        if (!adHocDryRun) {
+          const alertable = actions.filter((a) =>
+            ["killed", "rekilled", "dry_run", "unstubbable", "error"].includes(a.action),
+          );
+          if (alertable.length > 0) {
+            const category = effectiveDryRun ? "dry_run" : stage;
+            const sig = `${period.periodKey}:${category}:${alertable
+              .map((a) => `${a.script}:${a.action}`)
+              .sort()
+              .join(",")}`;
+            const alertMsg = formatStageAlert({
+              accountId: config.accountId,
+              stage,
+              basePlanUsd: config.basePlanUsd,
+              totalOverageUsd: pricing.totalOverageUsd,
+              effectiveTotalBudgetUsd: config.totalBudgetUsd + extraUsd,
+              dryRun: effectiveDryRun,
+              services: Object.values(pricing.services),
+              topResources: pricing.topResources,
+              actions: alertable,
+            });
+            await sendAlert(env, category, sig, alertMsg);
+          }
         }
       }
-    }
 
-    // Only update PREV_METRICS and AUDIT_LOG during real checks (never during ad-hoc Dry Check!)
-    if (!adHocDryRun) {
-      const existingAudit = await getAuditLog(env.GUARD_KV);
-      const dedupedAudit = dedupeAuditEvents(existingAudit, auditEvents);
-      await Promise.all([
-        savePrevMetrics(env.GUARD_KV, buildPrevMetrics(period.periodKey, capturedAt, collected.raw)),
-        appendAuditEvents(env.GUARD_KV, dedupedAudit),
-      ]);
+      // Only update PREV_METRICS and AUDIT_LOG during real checks (never during ad-hoc Dry Check!)
+      if (!adHocDryRun) {
+        const existingAudit = await getAuditLog(env.GUARD_KV);
+        const dedupedAudit = dedupeAuditEvents(existingAudit, auditEvents);
+        wroteNewAudit = dedupedAudit.length > 0;
+        await Promise.all([
+          savePrevMetrics(env.GUARD_KV, buildPrevMetrics(period.periodKey, capturedAt, collected.raw)),
+          appendAuditEvents(env.GUARD_KV, dedupedAudit),
+        ]);
+      }
     }
   }
 
   // Reload killed records so snapshot reflects latest state after any kills/rekills
-  const latestKilledMap = adHocDryRun ? killedMap : await listKilledRecords(env.GUARD_KV);
+  const latestKilledMap = adHocDryRun || config.planMode === "free" ? killedMap : await listKilledRecords(env.GUARD_KV);
   const killedObj: Record<string, KilledRecord> = Object.create(null);
   for (const [k, v] of latestKilledMap.entries()) {
     killedObj[k] = v;
@@ -1138,9 +1232,49 @@ export async function evaluateSpendGuard(
     driftedScripts: driftedUnderLimit,
   });
 
+  // Determine KV write throttling in Free mode (protects 1,000 KV writes/day account cap)
+  let shouldWriteSnapshot = !adHocDryRun;
+  let shouldWriteDaily = !adHocDryRun;
+  if (!adHocDryRun && config.planMode === "free") {
+    const prevCapturedMs = previousSnapshot ? Date.parse(previousSnapshot.capturedAt) : NaN;
+    const elapsedMin = Number.isFinite(prevCapturedMs)
+      ? (now.getTime() - prevCapturedMs) / 60_000
+      : Number.POSITIVE_INFINITY;
+    const prevDailyAt = previousSnapshot?.lastDailyWriteAt ?? previousSnapshot?.capturedAt;
+    const prevDailyMs = prevDailyAt ? Date.parse(prevDailyAt) : NaN;
+    const dailyElapsedMin = Number.isFinite(prevDailyMs)
+      ? (now.getTime() - prevDailyMs) / 60_000
+      : Number.POSITIVE_INFINITY;
+    const utcDayChanged =
+      !previousSnapshot || previousSnapshot.capturedAt.slice(0, 10) !== todayDate;
+    const prevFreeStatus = previousSnapshot?.freeTier?.todayStatus;
+    const statusEscalated =
+      !prevFreeStatus || FREE_STATUS_RANK[freeTier.todayStatus] > FREE_STATUS_RANK[prevFreeStatus];
+
+    shouldWriteDaily = !previousSnapshot || utcDayChanged || dailyElapsedMin >= 60;
+    if (options.actor === "cron") {
+      shouldWriteSnapshot =
+        !previousSnapshot ||
+        previousSnapshot.planMode !== "free" ||
+        elapsedMin >= config.freeSnapshotWriteIntervalMinutes ||
+        statusEscalated ||
+        wroteNewAudit ||
+        shouldWriteDaily;
+    } else {
+      // Explicit API refresh/check always persists LAST_SNAPSHOT immediately
+      shouldWriteSnapshot = true;
+    }
+  }
+
+  const lastDailyWriteAt = shouldWriteDaily
+    ? capturedAt
+    : (previousSnapshot?.lastDailyWriteAt ?? previousSnapshot?.capturedAt);
+
   const snapshot: UsageSnapshot = {
     capturedAt,
+    lastDailyWriteAt,
     accountId: config.accountId,
+    planMode: config.planMode,
     dryRun: effectiveDryRun,
     period: {
       start: period.start.toISOString(),
@@ -1167,6 +1301,7 @@ export async function evaluateSpendGuard(
       stage,
       override,
     },
+    freeTier,
     services: pricing.services,
     topResources: pricing.topResources,
     resources,
@@ -1175,41 +1310,44 @@ export async function evaluateSpendGuard(
     lastActions: options.readOnly ? (previousSnapshot?.lastActions ?? []) : actions,
   };
 
-  // Persist snapshot & daily history point (skip on ad-hoc Dry Check so LAST_SNAPSHOT stays clean!)
-  if (!adHocDryRun) {
-    let d1ReadTotal = 0;
-    let d1WriteTotal = 0;
-    for (const o of collected.raw.d1Ops.values()) {
-      d1ReadTotal += o.rowsRead;
-      d1WriteTotal += o.rowsWritten;
+  // Persist snapshot & daily history point (respecting Free-mode throttling and skipping ad-hoc Dry Check!)
+  if (shouldWriteSnapshot || shouldWriteDaily) {
+    const writes: Promise<void>[] = [];
+    if (shouldWriteSnapshot) {
+      writes.push(saveLastSnapshot(env.GUARD_KV, snapshot));
     }
-    let workerReqTotal = 0;
-    let workerCpuTotal = 0;
-    for (const w of collected.raw.workers.values()) {
-      workerReqTotal += w.requests;
-      workerCpuTotal += w.cpuTimeUs / 1_000;
-    }
-    const serviceOverages: Partial<Record<ServiceId, number>> = Object.create(null);
-    for (const svc of Object.values(pricing.services)) {
-      if (svc.overageUsd > 0) serviceOverages[svc.id] = svc.overageUsd;
-    }
+    if (shouldWriteDaily) {
+      let d1ReadTotal = 0;
+      let d1WriteTotal = 0;
+      for (const o of collected.raw.d1Ops.values()) {
+        d1ReadTotal += o.rowsRead;
+        d1WriteTotal += o.rowsWritten;
+      }
+      let workerReqTotal = 0;
+      let workerCpuTotal = 0;
+      for (const w of collected.raw.workers.values()) {
+        workerReqTotal += w.requests;
+        workerCpuTotal += w.cpuTimeUs / 1_000;
+      }
+      const serviceOverages: Partial<Record<ServiceId, number>> = Object.create(null);
+      for (const svc of Object.values(pricing.services)) {
+        if (svc.overageUsd > 0) serviceOverages[svc.id] = svc.overageUsd;
+      }
 
-    const dailyPoint: DailyHistoryPoint = {
-      date: capturedAt.slice(0, 10),
-      periodKey: period.periodKey,
-      updatedAt: capturedAt,
-      totalOverageUsd: pricing.totalOverageUsd,
-      d1RowsRead: d1ReadTotal,
-      d1RowsWritten: d1WriteTotal,
-      workerRequests: workerReqTotal,
-      workerCpuMs: Math.round(workerCpuTotal),
-      serviceOverages,
-    };
-
-    await Promise.all([
-      saveLastSnapshot(env.GUARD_KV, snapshot),
-      saveDailyPoint(env.GUARD_KV, dailyPoint),
-    ]);
+      const dailyPoint: DailyHistoryPoint = {
+        date: todayDate,
+        periodKey: period.periodKey,
+        updatedAt: capturedAt,
+        totalOverageUsd: pricing.totalOverageUsd,
+        d1RowsRead: d1ReadTotal,
+        d1RowsWritten: d1WriteTotal,
+        workerRequests: workerReqTotal,
+        workerCpuMs: Math.round(workerCpuTotal),
+        serviceOverages,
+      };
+      writes.push(saveDailyPoint(env.GUARD_KV, dailyPoint));
+    }
+    await Promise.all(writes);
   }
 
   return snapshot;

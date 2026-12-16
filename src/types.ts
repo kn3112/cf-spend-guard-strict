@@ -29,7 +29,76 @@ export const ALL_SERVICE_IDS: readonly ServiceId[] = [
 
 export type ServiceStatus = "active" | "inactive" | "missing_permission" | "error";
 
+export type PlanMode = "free" | "paid";
+
 export type GuardStage = "ok" | "warn" | "soft_kill" | "hard_kill";
+
+export type FreeQuotaStatus = "ok" | "warn" | "critical" | "exceeded";
+
+export type FreeMetricWindow = "day" | "month" | "total" | "invocation";
+
+export type UpgradeVerdict = "stay_free" | "consider_paid" | "upgrade_recommended";
+
+export interface FreeMetricBreakdown {
+  key: string;
+  label: string;
+  unit: string;
+  window: FreeMetricWindow;
+  todayUsed: number;
+  cyclePeakUsed: number;
+  cyclePeakDate: string | null;
+  limit: number;
+  pctToday: number;
+  pctPeak: number;
+  todayStatus: FreeQuotaStatus;
+  peakStatus: FreeQuotaStatus;
+  status: FreeQuotaStatus;
+  note?: string;
+}
+
+export interface FreeServiceSummary {
+  id: ServiceId;
+  label: string;
+  serviceStatus: ServiceStatus;
+  serviceStatusDetail?: string;
+  todayStatus: FreeQuotaStatus;
+  peakStatus: FreeQuotaStatus;
+  status: FreeQuotaStatus;
+  maxPctToday: number;
+  maxPctPeak: number;
+  metrics: FreeMetricBreakdown[];
+}
+
+export interface UpgradeAdvisorReason {
+  service: ServiceId;
+  metricKey: string;
+  metric: string;
+  severity: "warn" | "critical" | "exceeded";
+  pct: number;
+  detail: string;
+}
+
+export interface UpgradeAdvisor {
+  verdict: UpgradeVerdict;
+  summary: string;
+  reasons: UpgradeAdvisorReason[];
+  estimatedPaidMonthlyUsd: number;
+  estimatedPaidOverageUsd: number;
+  kvGuardWritesNote: string;
+}
+
+export interface FreeTierEvaluation {
+  todayDate: string;
+  warnPct: number;
+  critPct: number;
+  todayStatus: FreeQuotaStatus;
+  cycleStatus: FreeQuotaStatus;
+  overallStatus: FreeQuotaStatus;
+  maxPctToday: number;
+  maxPctCyclePeak: number;
+  services: Record<ServiceId, FreeServiceSummary>;
+  upgradeAdvisor: UpgradeAdvisor;
+}
 
 export interface MetricBreakdown {
   key: string;
@@ -147,6 +216,8 @@ export type AuditEventType =
   | "budget_override"
   | "ci_redeployed_under_limit"
   | "unstubbable_warning"
+  | "free_quota_warn"
+  | "free_quota_crit"
   | "cron_error"
   | "dry_run";
 
@@ -224,6 +295,8 @@ export interface WorkerInventoryRow {
   name: string;
   requests: number;
   cpuMs: number;
+  maxCpuMs?: number;
+  p99CpuMs?: number;
   observabilityBytes: number;
   inScope: boolean;
   status: WorkerGuardStatus;
@@ -290,7 +363,9 @@ export interface OtherServiceRow {
 
 export interface UsageSnapshot {
   capturedAt: string;
+  lastDailyWriteAt?: string;
   accountId: string;
+  planMode: PlanMode;
   dryRun: boolean;
   period: {
     start: string;
@@ -317,6 +392,7 @@ export interface UsageSnapshot {
     stage: GuardStage;
     override: CycleOverride | null;
   };
+  freeTier?: FreeTierEvaluation;
   services: Record<ServiceId, ServiceCostSummary>;
   topResources: ResourceUsageItem[];
   resources: {

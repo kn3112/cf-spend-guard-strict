@@ -1,3 +1,5 @@
+import type { PlanMode } from "./types";
+
 export class ConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -7,6 +9,10 @@ export class ConfigError extends Error {
 
 export interface GuardConfig {
   accountId: string;
+  planMode: PlanMode;
+  freeWarnPct: number;
+  freeCritPct: number;
+  freeSnapshotWriteIntervalMinutes: number;
   billingDay: number;
   basePlanUsd: number;
   totalBudgetUsd: number;
@@ -141,8 +147,52 @@ export function validateConfig(env: Env): GuardConfig {
 
   const dryRun = parseBooleanFlag(env.DRY_RUN, "DRY_RUN");
 
+  const planModeRaw = (env.PLAN_MODE ?? "").trim().toLowerCase();
+  let planMode: PlanMode = "paid";
+  if (planModeRaw === "" || planModeRaw === "paid") {
+    planMode = "paid";
+  } else if (planModeRaw === "free") {
+    planMode = "free";
+  } else {
+    throw new ConfigError(`PLAN_MODE must be "free" or "paid" (got "${env.PLAN_MODE}")`);
+  }
+
+  let freeWarnPct = 70;
+  if (env.FREE_WARN_PCT !== undefined && env.FREE_WARN_PCT.trim() !== "") {
+    freeWarnPct = parseRequiredNumber(env.FREE_WARN_PCT, "FREE_WARN_PCT");
+  }
+  let freeCritPct = 90;
+  if (env.FREE_CRIT_PCT !== undefined && env.FREE_CRIT_PCT.trim() !== "") {
+    freeCritPct = parseRequiredNumber(env.FREE_CRIT_PCT, "FREE_CRIT_PCT");
+  }
+  if (!(0 < freeWarnPct && freeWarnPct < freeCritPct && freeCritPct <= 100)) {
+    throw new ConfigError(
+      `Free tier percentages must satisfy 0 < FREE_WARN_PCT (${freeWarnPct}) < FREE_CRIT_PCT (${freeCritPct}) <= 100`,
+    );
+  }
+
+  let freeSnapshotWriteIntervalMinutes = 15;
+  if (
+    env.FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES !== undefined &&
+    env.FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES.trim() !== ""
+  ) {
+    freeSnapshotWriteIntervalMinutes = parseRequiredNumber(
+      env.FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES,
+      "FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES",
+    );
+    if (freeSnapshotWriteIntervalMinutes < 0 || freeSnapshotWriteIntervalMinutes > 1440) {
+      throw new ConfigError(
+        `FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES must be between 0 and 1440 (got "${env.FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES}")`,
+      );
+    }
+  }
+
   return {
     accountId,
+    planMode,
+    freeWarnPct,
+    freeCritPct,
+    freeSnapshotWriteIntervalMinutes,
     billingDay: billingDayRaw,
     basePlanUsd,
     totalBudgetUsd,

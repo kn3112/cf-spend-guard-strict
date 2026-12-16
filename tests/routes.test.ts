@@ -21,6 +21,7 @@ function makeTestEnv(overrides: Partial<Env> = {}): Env {
     ALLOW_ALL_SCOPE: "true",
     SELF_SCRIPT_NAME: "cf-spend-guard",
     DRY_RUN: "false",
+    PLAN_MODE: "paid",
     CF_API_TOKEN: "cf-secret-token-value",
     GUARD_API_KEY: "dedicated-guard-admin-key",
     ...overrides,
@@ -35,6 +36,7 @@ function makeSnapshot(totalOverageUsd: number, stage: UsageSnapshot["budget"]["s
   return {
     capturedAt: "2026-12-16T00:00:00Z",
     accountId: "0123456789abcdef0123456789abcdef",
+    planMode: "paid",
     dryRun: false,
     period: {
       start: "2026-12-01T00:00:00.000Z",
@@ -375,5 +377,77 @@ describe("strict routing, read-only GETs, validation, and operational endpoints"
     const js = await jsRes.text();
     expect(js).not.toContain("innerHTML");
     expect(js).not.toContain("outerHTML");
+  });
+
+  it("GET /status returns planMode and freeTierSummary, and POST /api/restore omits Paid threshold warning in Free mode", async () => {
+    const testEnv = makeTestEnv({ PLAN_MODE: "free" });
+    const snap = makeSnapshot(0.9, "soft_kill");
+    snap.planMode = "free";
+    snap.freeTier = {
+      todayDate: "2026-12-16",
+      warnPct: 70,
+      critPct: 90,
+      todayStatus: "exceeded",
+      cycleStatus: "exceeded",
+      overallStatus: "exceeded",
+      maxPctToday: 193.5,
+      maxPctCyclePeak: 193.5,
+      services: {} as NonNullable<UsageSnapshot["freeTier"]>["services"],
+      upgradeAdvisor: {
+        verdict: "upgrade_recommended",
+        summary: "Upgrade recommended",
+        reasons: [],
+        estimatedPaidMonthlyUsd: 5.9,
+        estimatedPaidOverageUsd: 0.9,
+        kvGuardWritesNote: "throttled",
+      },
+    };
+    await saveLastSnapshot(testEnv.GUARD_KV, snap);
+
+    const statusRes = await runFetch(
+      new Request("https://guard.example.com/status", {
+        headers: { "x-guard-key": "dedicated-guard-admin-key" },
+      }),
+      testEnv,
+    );
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as {
+      planMode: string;
+      freeTierSummary: { todayStatus: string; verdict: string; maxPctToday: number } | null;
+    };
+    expect(statusJson.planMode).toBe("free");
+    expect(statusJson.freeTierSummary?.todayStatus).toBe("exceeded");
+    expect(statusJson.freeTierSummary?.verdict).toBe("upgrade_recommended");
+
+    await saveKilledRecord(testEnv.GUARD_KV, "manual-worker", {
+      status: "killed",
+      previous: [{ version_id: "orig-v1", percentage: 100 }],
+      stubVersionId: "stub-v1",
+      killedAt: "2026-12-16T00:00:00Z",
+      updatedAt: "2026-12-16T00:00:00Z",
+      reason: "manual",
+    });
+
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ success: true, result: { id: "dep-1" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+
+    const restoreRes = await runFetch(
+      new Request("https://guard.example.com/api/restore", {
+        method: "POST",
+        headers: {
+          "x-guard-key": "dedicated-guard-admin-key",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ script: "manual-worker" }),
+      }),
+      testEnv,
+    );
+    expect(restoreRes.status).toBe(200);
+    const restoreJson = (await restoreRes.json()) as { warning?: string };
+    expect(restoreJson.warning).toBeUndefined();
   });
 });

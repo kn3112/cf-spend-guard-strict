@@ -19,6 +19,16 @@ An **all-in-one Account-Wide Cloudflare Spend Guard ($6/cycle cap)** and **Web U
 | **`soft_kill`** | `$0.80 – < $0.95` | Stubs top actively spending Workers ranked by **active delta** vs. `PREV_METRICS` (covering >= 80% of stubbable active spend). **Never stubs idle Workers (`delta = 0`)** when static storage, Pages Functions, or unstubbable DOs cause overage. Immediately re-kills any stubbed Worker overwritten by CI. |
 | **`hard_kill`** | `>= $0.95` | Stubs **all** stubbable in-scope Workers (always excluding `SELF_SCRIPT_NAME` and `CYCLE_OVERRIDE.exemptScripts`). Re-kills any CI-redeployed Worker. Keeps the Dashboard alive. |
 
+## Free Plan Mode & Upgrade Readiness Advisor (`PLAN_MODE = "free"`)
+
+If your Cloudflare account is still on the **Workers Free** plan (before subscribing to the `$5/mo` Workers Paid plan), set `"PLAN_MODE": "free"` in `wrangler.jsonc` (or Worker environment variables):
+
+- **Official Dec 2026 Free Quotas across all 12 services:** tracks today's UTC usage, cycle daily peak, per-invocation CPU max/P99 vs. the `10 ms` Free limit, and account static caps (e.g., D1 `10` DBs max, `500 MB` max per DB, `100k` rows written/day, `5M` rows read/day; KV `1,000` writes/day; DO SQLite `100k` req/day; Observability `0.5 GB/day`).
+- **Upgrade Readiness Advisor:** evaluates whether you can safely **Stay on Free**, **Consider Paid (`$5/mo`)**, or **Upgrade to Paid Recommended**, displaying concrete breached/near-limit reasons alongside the exact simulated Paid monthly bill (`$5.00 + $X.XX` overage).
+- **Dashboard Plan Switcher:** toggle instantaneously between **Free Tier Quotas** and **Paid `$5` Simulation** views in the Web Dashboard.
+- **No Auto-Kill in Free Mode:** sends deduplicated `free_warn` / `free_crit` alerts (default `FREE_WARN_PCT = "70"`, `FREE_CRIT_PCT = "90"`), never auto-stubs Workers (manual Stub/Restore remains available). Flip `"PLAN_MODE": "paid"` anytime you upgrade to enable 3-stage automatic kill-switch.
+- **KV-Write Throttling (protects `1,000` KV writes/day Free cap):** skips `PREV_METRICS`, throttles `LAST_SNAPSHOT` cron writes to `FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES` (default `15` min), and writes `DAILY:<YYYY-MM-DD>` at most once per hour or on UTC date rollover (`<= 120` KV writes/day instead of ~864).
+
 ### Service-to-Worker Attribution (Stage 2)
 
 | Service | Mapping & Guard Behavior |

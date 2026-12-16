@@ -33,6 +33,10 @@ function makeValidEnv(overrides: Partial<Env> = {}): Env {
     ALLOW_ALL_SCOPE: "false",
     SELF_SCRIPT_NAME: "cf-spend-guard",
     DRY_RUN: "false",
+    PLAN_MODE: "",
+    FREE_WARN_PCT: "",
+    FREE_CRIT_PCT: "",
+    FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "",
     CF_API_TOKEN: "cf-test-token",
     GUARD_API_KEY: "guard-test-key",
     ...overrides,
@@ -101,6 +105,43 @@ describe("validateConfig", () => {
 
   it("fails fast on invalid regex in GUARD_SCOPE", () => {
     expect(() => validateConfig(makeValidEnv({ GUARD_SCOPE: "[unclosed" }))).toThrow(ConfigError);
+  });
+
+  it("parses PLAN_MODE and Free-tier thresholds with backwards-compatible defaults", () => {
+    const defaultCfg = validateConfig(makeValidEnv());
+    expect(defaultCfg.planMode).toBe("paid");
+    expect(defaultCfg.freeWarnPct).toBe(70);
+    expect(defaultCfg.freeCritPct).toBe(90);
+    expect(defaultCfg.freeSnapshotWriteIntervalMinutes).toBe(15);
+
+    const freeCfg = validateConfig(
+      makeValidEnv({
+        PLAN_MODE: "free",
+        FREE_WARN_PCT: "65",
+        FREE_CRIT_PCT: "85",
+        FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "20",
+      }),
+    );
+    expect(freeCfg.planMode).toBe("free");
+    expect(freeCfg.freeWarnPct).toBe(65);
+    expect(freeCfg.freeCritPct).toBe(85);
+    expect(freeCfg.freeSnapshotWriteIntervalMinutes).toBe(20);
+  });
+
+  it("rejects invalid PLAN_MODE, Free percentages, or write interval values", () => {
+    const badConfigs: Array<Partial<Env>> = [
+      { PLAN_MODE: "enterprise" },
+      { FREE_WARN_PCT: "0" },
+      { FREE_WARN_PCT: "90", FREE_CRIT_PCT: "90" },
+      { FREE_WARN_PCT: "95", FREE_CRIT_PCT: "80" },
+      { FREE_CRIT_PCT: "101" },
+      { FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "-1" },
+      { FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "2000" },
+      { FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES: "abc" },
+    ];
+    for (const bad of badConfigs) {
+      expect(() => validateConfig(makeValidEnv(bad))).toThrow(ConfigError);
+    }
   });
 });
 

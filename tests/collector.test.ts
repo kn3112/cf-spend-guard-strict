@@ -449,4 +449,116 @@ describe("collectAccountUsage soft-skip resilience", () => {
     // Observability fallback summed per-service bytes (60 GB)
     expect(collected.raw.observabilityIngestedGB).toBeCloseTo(60, 6);
   });
+
+  it("collects per-date breakdowns, Worker max/P99 CPU (µs), and daily Observability bins", async () => {
+    const testEnv = makeTestEnv();
+    const config = validateConfig(testEnv);
+    const period = getBillingPeriod(new Date("2026-12-16T12:00:00Z"), 1);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/graphql")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+        if (body.query?.includes("workersInvocationsAdaptive")) {
+          expect(body.query).toContain("max { cpuTime }");
+          expect(body.query).toContain("cpuTimeP99");
+          return jsonRes({
+            data: {
+              viewer: {
+                accounts: [
+                  {
+                    workers: [
+                      {
+                        dimensions: { date: "2026-12-09", scriptName: "heavy-app" },
+                        sum: { requests: 115, cpuTimeUs: 3_983_038 },
+                        max: { cpuTime: 599_552 },
+                        quantiles: { cpuTimeP99: 492_734 },
+                      },
+                      {
+                        dimensions: { date: "2026-12-16", scriptName: "heavy-app" },
+                        sum: { requests: 50, cpuTimeUs: 100_000 },
+                        max: { cpuTime: 6_500 },
+                        quantiles: { cpuTimeP99: 5_000 },
+                      },
+                    ],
+                    pages: [
+                      {
+                        dimensions: { date: "2026-12-16", scriptName: "site-pages" },
+                        sum: { requests: 2_500 },
+                        quantiles: { cpuTimeP50: 3 },
+                      },
+                    ],
+                    d1Ops: [
+                      {
+                        dimensions: { date: "2026-12-07", databaseId: "db-1" },
+                        sum: { rowsRead: 4_185_217, rowsWritten: 1_200 },
+                      },
+                      {
+                        dimensions: { date: "2026-12-16", databaseId: "db-1" },
+                        sum: { rowsRead: 250_000, rowsWritten: 193_542 },
+                      },
+                    ],
+                    d1Storage: [],
+                    kvOps: [
+                      {
+                        dimensions: { date: "2026-12-16", namespaceId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", actionType: "write" },
+                        sum: { requests: 420 },
+                      },
+                    ],
+                    kvStorage: [],
+                    doInvocations: [
+                      {
+                        dimensions: { date: "2026-12-16", scriptName: "do-app", namespaceId: "11111111-1111-1111-1111-111111111111" },
+                        sum: { requests: 900 },
+                      },
+                    ],
+                    doPeriodic: [
+                      {
+                        dimensions: { date: "2026-12-16", namespaceId: "11111111-1111-1111-1111-111111111111" },
+                        sum: { activeTime: 8_000_000, rowsRead: 12_000, rowsWritten: 800, storageReadUnits: 0, storageWriteUnits: 0, storageDeletes: 0 },
+                      },
+                    ],
+                    doSqlStorage: [],
+                    doKvStorage: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        return jsonRes({ data: { viewer: { accounts: [{}] } } });
+      }
+      if (url.includes("/workers/observability/usage")) {
+        return jsonRes({
+          success: true,
+          result: {
+            events: 500,
+            breakdown: [
+              { bin: "2026-12-15 00:00:00", service: "heavy-app", count: 200, eventSize: 120_000_000 },
+              { bin: "2026-12-16 00:00:00", service: "heavy-app", count: 300, eventSize: 250_000_000 },
+            ],
+          },
+        });
+      }
+      if (url.endsWith("/workers/scripts")) {
+        return jsonRes({ success: true, result: [] });
+      }
+      return jsonRes({ success: true, result: [] });
+    });
+
+    const collected = await collectAccountUsage(testEnv, config, period);
+    expect(collected.raw.workers.get("heavy-app")?.requests).toBe(165);
+    expect(collected.raw.workers.get("heavy-app")?.maxCpuUs).toBe(599_552);
+    expect(collected.raw.workers.get("heavy-app")?.p99CpuUs).toBe(492_734);
+    expect(collected.raw.daily.workersRequests.get("2026-12-16")).toBe(50);
+    expect(collected.raw.daily.workersMaxCpuUs.get("2026-12-09")?.maxCpuUs).toBe(599_552);
+    expect(collected.raw.daily.pagesRequests.get("2026-12-16")).toBe(2_500);
+    expect(collected.raw.daily.d1.get("2026-12-07")?.rowsRead).toBe(4_185_217);
+    expect(collected.raw.daily.d1.get("2026-12-16")?.rowsWritten).toBe(193_542);
+    expect(collected.raw.daily.kv.get("2026-12-16")?.writes).toBe(420);
+    expect(collected.raw.daily.do.get("2026-12-16")?.requests).toBe(900);
+    expect(collected.raw.daily.do.get("2026-12-16")?.sqliteRowsWritten).toBe(800);
+    expect(collected.raw.daily.observabilityBytes.get("2026-12-16")).toBe(250_000_000);
+    expect(collected.raw.daily.observabilityBytes.get("2026-12-15")).toBe(120_000_000);
+  });
 });

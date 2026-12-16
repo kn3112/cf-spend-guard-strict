@@ -221,3 +221,33 @@ export function formatStageAlert(params: {
 
   return lines.join("\n");
 }
+
+export function formatFreeTierAlert(params: {
+  accountId: string;
+  freeTier: import("./types").FreeTierEvaluation;
+  dryRun: boolean;
+}): string {
+  const { freeTier } = params;
+  const icon =
+    freeTier.todayStatus === "exceeded"
+      ? "🚨"
+      : freeTier.todayStatus === "critical"
+        ? "🛑"
+        : "⚠️";
+  const prefix = params.dryRun ? "[DRY-RUN] " : "";
+  const lines: string[] = [
+    `${icon} ${prefix}CF Spend Guard FREE Mode [${params.accountId.slice(0, 8)}…] — Today (${freeTier.todayDate} UTC): ${freeTier.todayStatus.toUpperCase()}`,
+    `Peak today: ${freeTier.maxPctToday.toFixed(1)}% · Auto-kill: OFF (Free plan)`,
+    `Upgrade Advisor: ${freeTier.upgradeAdvisor.verdict.toUpperCase()} (Paid estimate: $${freeTier.upgradeAdvisor.estimatedPaidMonthlyUsd.toFixed(4)}/mo)`,
+  ];
+
+  const topReasons = freeTier.upgradeAdvisor.reasons.slice(0, 8);
+  if (topReasons.length > 0) {
+    lines.push("Quotas near or over Free limits:");
+    for (const r of topReasons) {
+      lines.push(`• [${r.severity.toUpperCase()}] ${r.metric}: ${r.detail}`);
+    }
+  }
+
+  return lines.join("\n");
+}

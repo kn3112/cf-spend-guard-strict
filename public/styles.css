@@ -1047,3 +1047,181 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
 }
+
+/* Free Tier Mode & Upgrade Readiness Advisor */
+.hero-top-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-block-end: 0.65rem;
+  border-block-end: 1px solid var(--border);
+}
+
+.hero-top-bar h2 {
+  font-size: 1.12rem;
+  font-weight: 700;
+}
+
+.callout-info {
+  padding: 0.8rem 1rem;
+  border-radius: var(--radius-sm);
+  background: var(--info-bg);
+  border: 1px solid var(--info);
+  color: var(--text);
+  font-size: 0.88rem;
+}
+
+.advisor-card {
+  padding: 1rem 1.15rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.advisor-stay_free {
+  border-color: var(--ok);
+}
+
+.advisor-consider_paid {
+  border-color: var(--warn);
+}
+
+.advisor-upgrade_recommended {
+  border-color: var(--danger);
+}
+
+.advisor-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.advisor-head h3 {
+  font-size: 0.98rem;
+  font-weight: 700;
+  margin-block-end: 0.25rem;
+}
+
+.advisor-metrics-row {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.65rem;
+}
+
+.advisor-stat {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.6rem 0.8rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.advisor-stat strong {
+  font-size: 1.05rem;
+}
+
+.advisor-reasons {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.advisor-reason-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.stage-critical {
+  background: var(--soft-bg);
+  color: var(--soft);
+}
+
+.stage-exceeded {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.window-tag {
+  display: inline-block;
+  padding: 0.05rem 0.38rem;
+  border-radius: 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 600;
+  margin-inline-start: 0.35rem;
+}
+
+/* Native <progress> styling (Modern Web Guidance: separate vendor pseudo-elements, custom property fill) */
+.quota-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  inline-size: 100%;
+  block-size: 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.12);
+  --progress-bar-fill: var(--ok);
+}
+
+.quota-progress.quota-warn {
+  --progress-bar-fill: var(--warn);
+}
+
+.quota-progress.quota-critical {
+  --progress-bar-fill: var(--soft);
+}
+
+.quota-progress.quota-exceeded {
+  --progress-bar-fill: var(--danger);
+}
+
+.quota-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.quota-progress::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: 999px;
+  transition: inline-size 0.25s ease;
+}
+
+.quota-progress::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: 999px;
+}
+
+.text-danger {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.text-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.seg-btn {
+  min-block-size: 36px;
+}
