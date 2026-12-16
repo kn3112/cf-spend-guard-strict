@@ -47,27 +47,20 @@ const CORE_GRAPHQL_QUERY = `query(
         max { byteCount }
       }
       doInvocations: durableObjectsInvocationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName }
-        sum { requests rowsRead rowsWritten }
+        dimensions { scriptName namespaceId }
+        sum { requests }
       }
       doPeriodic: durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName }
-        sum { activeTime rowsRead rowsWritten }
+        dimensions { namespaceId }
+        sum { activeTime rowsRead rowsWritten storageReadUnits storageWriteUnits storageDeletes }
       }
-      doStorage: durableObjectsStorageGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
+      doSqlStorage: durableObjectsSqlStorageGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
         dimensions { date namespaceId }
         max { storedBytes }
       }
-    }
-  }
-}`;
-
-const DO_LEGACY_OPS_GRAPHQL_QUERY = `query($acc: string!, $startTs: Time!, $endTs: Time!) {
-  viewer {
-    accounts(filter: { accountTag: $acc }) {
-      doLegacy: durableObjectsPeriodicGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { scriptName }
-        sum { storageReadUnits storageWriteUnits storageDeletes }
+      doKvStorage: durableObjectsStorageGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
+        dimensions { date namespaceIds }
+        max { storedBytes }
       }
     }
   }
@@ -92,7 +85,7 @@ const QUEUES_GRAPHQL_QUERY = `query($acc: string!, $startTs: Time!, $endTs: Time
   viewer {
     accounts(filter: { accountTag: $acc }) {
       queues: queueMessageOperationsAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
-        dimensions { queueID }
+        dimensions { queueId }
         sum { billableOperations }
       }
     }
@@ -105,6 +98,7 @@ const WORKFLOWS_GRAPHQL_QUERY = `query($acc: string!, $startDate: Date!, $endDat
       workflows: workflowsAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
         dimensions { workflowName }
         count
+        sum { stepCount }
       }
     }
   }
@@ -113,7 +107,7 @@ const WORKFLOWS_GRAPHQL_QUERY = `query($acc: string!, $startDate: Date!, $endDat
 const VECTORIZE_GRAPHQL_QUERY = `query($acc: string!, $startTs: Time!, $endTs: Time!) {
   viewer {
     accounts(filter: { accountTag: $acc }) {
-      vectorize: vectorizeQueriesAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
+      vectorize: vectorizeV2QueriesAdaptiveGroups(limit: 10000, filter: { datetime_geq: $startTs, datetime_leq: $endTs }) {
         dimensions { indexName }
         sum { queriedVectorDimensions }
       }
@@ -135,8 +129,8 @@ const AI_GRAPHQL_QUERY = `query($acc: string!, $startDate: Date!, $endDate: Date
 const BUILDS_GRAPHQL_QUERY = `query($acc: string!, $startDate: Date!, $endDate: Date!) {
   viewer {
     accounts(filter: { accountTag: $acc }) {
-      builds: workersBuildsAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
-        sum { buildDurationSeconds }
+      builds: workersBuildsBuildMinutesAdaptiveGroups(limit: 10000, filter: { date_geq: $startDate, date_leq: $endDate }) {
+        sum { buildMinutes }
       }
     }
   }
@@ -200,9 +194,13 @@ interface CoreAccountGraphQL extends Record<string, unknown> {
     max?: { byteCount?: number };
   }>;
   doInvocations?: Array<{
-    dimensions?: { scriptName?: string };
+    dimensions?: { scriptName?: string; namespaceId?: string };
+    sum?: { requests?: number };
+  }>;
+  doPeriodic?: Array<{
+    dimensions?: { namespaceId?: string; scriptName?: string };
     sum?: {
-      requests?: number;
+      activeTime?: number;
       rowsRead?: number;
       rowsWritten?: number;
       storageReadUnits?: number;
@@ -210,20 +208,13 @@ interface CoreAccountGraphQL extends Record<string, unknown> {
       storageDeletes?: number;
     };
   }>;
-  doPeriodic?: Array<{
-    dimensions?: { scriptName?: string };
-    sum?: { activeTime?: number; rowsRead?: number; rowsWritten?: number };
-  }>;
-  doStorage?: Array<{
-    dimensions?: { date?: string; namespaceId?: string; scriptName?: string };
+  doSqlStorage?: Array<{
+    dimensions?: { date?: string; namespaceId?: string };
     max?: { storedBytes?: number };
   }>;
-}
-
-interface DoLegacyOpsGraphQL extends Record<string, unknown> {
-  doLegacy?: Array<{
-    dimensions?: { scriptName?: string };
-    sum?: { storageReadUnits?: number; storageWriteUnits?: number; storageDeletes?: number };
+  doKvStorage?: Array<{
+    dimensions?: { date?: string; namespaceIds?: string[] };
+    max?: { storedBytes?: number };
   }>;
 }
 
@@ -240,7 +231,7 @@ interface R2AccountGraphQL extends Record<string, unknown> {
 
 interface QueuesAccountGraphQL extends Record<string, unknown> {
   queues?: Array<{
-    dimensions?: { queueID?: string; queueId?: string };
+    dimensions?: { queueId?: string; queueID?: string };
     sum?: { billableOperations?: number };
   }>;
 }
@@ -249,7 +240,7 @@ interface WorkflowsAccountGraphQL extends Record<string, unknown> {
   workflows?: Array<{
     dimensions?: { workflowName?: string };
     count?: number;
-    sum?: { steps?: number; billableSteps?: number };
+    sum?: { stepCount?: number; billableSteps?: number; steps?: number };
   }>;
 }
 
@@ -269,7 +260,7 @@ interface AiAccountGraphQL extends Record<string, unknown> {
 
 interface BuildsAccountGraphQL extends Record<string, unknown> {
   builds?: Array<{
-    sum?: { buildDurationSeconds?: number; buildMinutes?: number };
+    sum?: { buildMinutes?: number; buildDurationSeconds?: number };
   }>;
 }
 
@@ -290,6 +281,14 @@ interface CfVectorizeIndex {
 }
 
 interface ObservabilityUsagePayload {
+  events?: number;
+  breakdown?: Array<{
+    bin?: string;
+    dataset?: string;
+    service?: string;
+    count?: number;
+    eventSize?: number;
+  }>;
   ingestedBytes?: number;
   totalBytes?: number;
   bytes?: number;
@@ -355,11 +354,12 @@ export async function collectAccountUsage(
   const endDate = period.end.toISOString().slice(0, 10);
   const startTs = period.start.toISOString();
   const endTs = period.end.toISOString();
+  const startMs = String(period.start.getTime());
+  const endMs = String(period.end.getTime());
   const vars = { acc: config.accountId, startDate, endDate, startTs, endTs };
 
   const [
     coreRes,
-    doLegacyRes,
     scriptsDiscovery,
     d1ListRes,
     kvListRes,
@@ -374,10 +374,6 @@ export async function collectAccountUsage(
     nativeSpendPolicies,
   ] = await Promise.all([
     graphql<CoreAccountGraphQL>(env, CORE_GRAPHQL_QUERY, vars),
-    graphql<DoLegacyOpsGraphQL>(env, DO_LEGACY_OPS_GRAPHQL_QUERY, vars).then(
-      (data) => ({ ok: true as const, data }),
-      () => ({ ok: false as const, data: null }),
-    ),
     listScriptsWithBindings(env, config),
     cfFetchAllPages<CfD1Database>(env, "/d1/database").catch(() => [] as CfD1Database[]),
     cfFetchAllPages<CfKvNamespace>(env, "/storage/kv/namespaces").catch(() => [] as CfKvNamespace[]),
@@ -408,7 +404,7 @@ export async function collectAccountUsage(
     ),
     cfFetch<ObservabilityUsagePayload>(
       env,
-      `/workers/observability/usage?from=${encodeURIComponent(startTs)}&to=${encodeURIComponent(endTs)}`,
+      `/workers/observability/usage?from=${encodeURIComponent(startMs)}&to=${encodeURIComponent(endMs)}`,
     ).then(
       (data) => ({ ok: true as const, data }),
       (err: unknown) => ({ ok: false as const, err }),
@@ -507,6 +503,10 @@ export async function collectAccountUsage(
   }
 
   // Core: Durable Objects
+  const nsIdToScript = new Map<string, string>();
+  for (const [normId, ns] of doNsById.entries()) {
+    if (ns.script) nsIdToScript.set(normId, ns.script);
+  }
   const ensureDo = (scriptName: string) => {
     let entry = raw.doOps.get(scriptName);
     if (!entry) {
@@ -524,53 +524,53 @@ export async function collectAccountUsage(
     return entry;
   };
   for (const row of coreRes.doInvocations ?? []) {
-    const scriptName = row.dimensions?.scriptName;
+    const rawNsId = row.dimensions?.namespaceId;
+    const normNsId = rawNsId ? normalizeId(rawNsId) : undefined;
+    const scriptName = row.dimensions?.scriptName ?? (normNsId ? nsIdToScript.get(normNsId) : undefined);
+    if (normNsId && row.dimensions?.scriptName && !nsIdToScript.has(normNsId)) {
+      nsIdToScript.set(normNsId, row.dimensions.scriptName);
+    }
     if (!scriptName) continue;
     const entry = ensureDo(scriptName);
     entry.requests += row.sum?.requests ?? 0;
+  }
+  for (const row of coreRes.doPeriodic ?? []) {
+    const rawNsId = row.dimensions?.namespaceId;
+    const normNsId = rawNsId ? normalizeId(rawNsId) : undefined;
+    const scriptName =
+      row.dimensions?.scriptName ??
+      (normNsId ? nsIdToScript.get(normNsId) : undefined) ??
+      normNsId;
+    if (!scriptName) continue;
+    const entry = ensureDo(scriptName);
+    entry.activeTimeUs += row.sum?.activeTime ?? 0;
     entry.sqliteRowsRead += row.sum?.rowsRead ?? 0;
     entry.sqliteRowsWritten += row.sum?.rowsWritten ?? 0;
     entry.legacyReads += row.sum?.storageReadUnits ?? 0;
     entry.legacyWrites += row.sum?.storageWriteUnits ?? 0;
     entry.legacyDeletes += row.sum?.storageDeletes ?? 0;
   }
-  for (const row of coreRes.doPeriodic ?? []) {
-    const scriptName = row.dimensions?.scriptName;
-    if (!scriptName) continue;
-    const entry = ensureDo(scriptName);
-    entry.activeTimeUs += row.sum?.activeTime ?? 0;
-    // Prefer periodic SQLite row counters if invocations did not report them
-    if ((row.sum?.rowsRead ?? 0) > 0 && entry.sqliteRowsRead === 0) {
-      entry.sqliteRowsRead += row.sum?.rowsRead ?? 0;
-    }
-    if ((row.sum?.rowsWritten ?? 0) > 0 && entry.sqliteRowsWritten === 0) {
-      entry.sqliteRowsWritten += row.sum?.rowsWritten ?? 0;
-    }
-  }
-  if (doLegacyRes.ok && doLegacyRes.data?.doLegacy) {
-    for (const row of doLegacyRes.data.doLegacy) {
-      const scriptName = row.dimensions?.scriptName;
-      if (!scriptName) continue;
-      const entry = ensureDo(scriptName);
-      entry.legacyReads += row.sum?.storageReadUnits ?? 0;
-      entry.legacyWrites += row.sum?.storageWriteUnits ?? 0;
-      entry.legacyDeletes += row.sum?.storageDeletes ?? 0;
-    }
-  }
-  // Key DO storage by normalized namespaceId (never collapse multi-namespace Workers!)
-  for (const row of coreRes.doStorage ?? []) {
+  // Key SQLite DO storage by normalized namespaceId (never collapse multi-namespace Workers!)
+  for (const row of coreRes.doSqlStorage ?? []) {
     const date = row.dimensions?.date;
-    if (!date) continue;
     const rawNsId = row.dimensions?.namespaceId;
-    const normNsId = rawNsId ? normalizeId(rawNsId) : undefined;
-    const ns = normNsId ? doNsById.get(normNsId) : undefined;
-    const storageKey = normNsId ?? row.dimensions?.scriptName;
-    if (!storageKey) continue;
+    if (!date || !rawNsId) continue;
+    const normNsId = normalizeId(rawNsId);
     const bytes = row.max?.storedBytes ?? 0;
-    const targetMap = ns?.use_sqlite === false ? raw.doLegacyDailyStorage : raw.doSqliteDailyStorage;
-    const list = targetMap.get(storageKey) ?? [];
+    const list = raw.doSqliteDailyStorage.get(normNsId) ?? [];
     list.push({ date, bytes });
-    targetMap.set(storageKey, list);
+    raw.doSqliteDailyStorage.set(normNsId, list);
+  }
+  // Legacy KV-backed DO storage (durableObjectsStorageGroups returns namespaceIds: string[])
+  for (const row of coreRes.doKvStorage ?? []) {
+    const date = row.dimensions?.date;
+    const nsIds = row.dimensions?.namespaceIds;
+    if (!date || !Array.isArray(nsIds) || nsIds.length === 0) continue;
+    const storageKey = nsIds.map((id) => normalizeId(id)).sort().join(",");
+    const bytes = row.max?.storedBytes ?? 0;
+    const list = raw.doLegacyDailyStorage.get(storageKey) ?? [];
+    list.push({ date, bytes });
+    raw.doLegacyDailyStorage.set(storageKey, list);
   }
 
   // Optional: R2
@@ -606,10 +606,10 @@ export async function collectAccountUsage(
     classifySoftSkip(raw, "r2", r2Res.err, "R2 is not enabled on this account.");
   }
 
-  // Optional: Queues (join queueID -> queue_name from GET /queues)
+  // Optional: Queues (join queueId -> queue_name from GET /queues)
   if (queuesGqlRes.ok) {
     for (const row of queuesGqlRes.data.queues ?? []) {
-      const queueId = row.dimensions?.queueID ?? row.dimensions?.queueId;
+      const queueId = row.dimensions?.queueId ?? row.dimensions?.queueID;
       if (!queueId) continue;
       const qName = queuesById.get(queueId)?.queue_name ?? queueId;
       const prev = raw.queuesOps.get(queueId) ?? { name: qName, ops: 0 };
@@ -625,7 +625,7 @@ export async function collectAccountUsage(
     for (const row of workflowsGqlRes.data.workflows ?? []) {
       const wfName = row.dimensions?.workflowName;
       if (!wfName) continue;
-      const steps = row.sum?.billableSteps ?? row.sum?.steps ?? row.count ?? 0;
+      const steps = row.sum?.stepCount ?? row.sum?.billableSteps ?? row.sum?.steps ?? row.count ?? 0;
       raw.workflowsSteps.set(wfName, (raw.workflowsSteps.get(wfName) ?? 0) + steps);
     }
   } else {
@@ -684,7 +684,18 @@ export async function collectAccountUsage(
   if (obsRes.ok && obsRes.data) {
     const payload = obsRes.data;
     let serviceBytesSum = 0;
-    if (Array.isArray(payload.services)) {
+    if (Array.isArray(payload.breakdown)) {
+      for (const item of payload.breakdown) {
+        const svc = item.service;
+        const b = typeof item.eventSize === "number" ? item.eventSize : 0;
+        if (b > 0) {
+          serviceBytesSum += b;
+          if (svc) {
+            raw.observabilityByService.set(svc, (raw.observabilityByService.get(svc) ?? 0) + b);
+          }
+        }
+      }
+    } else if (Array.isArray(payload.services)) {
       for (const item of payload.services) {
         const svc = item.service ?? item.name;
         const b = item.bytes ?? item.ingestedBytes ?? 0;

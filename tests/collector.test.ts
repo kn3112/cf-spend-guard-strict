@@ -182,6 +182,16 @@ describe("collectAccountUsage soft-skip resilience", () => {
         const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
         const q = body.query ?? "";
         if (q.includes("workersInvocationsAdaptive")) {
+          // Verify fixed live Cloudflare GraphQL schema: no rowsRead on durableObjectsInvocationsAdaptiveGroups,
+          // namespaceId on durableObjectsPeriodicGroups, durableObjectsSqlStorageGroups for SQLite storage.
+          const doInvBlock = q.slice(q.indexOf("doInvocations:"), q.indexOf("doPeriodic:"));
+          const doPerBlock = q.slice(q.indexOf("doPeriodic:"), q.indexOf("doSqlStorage:"));
+          expect(doInvBlock).not.toContain("rowsRead");
+          expect(doInvBlock).not.toContain("rowsWritten");
+          expect(doPerBlock).toContain("namespaceId");
+          expect(doPerBlock).not.toContain("scriptName");
+          expect(q).toContain("durableObjectsSqlStorageGroups");
+          expect(q).toContain("namespaceIds");
           return jsonRes({
             data: {
               viewer: {
@@ -193,14 +203,45 @@ describe("collectAccountUsage soft-skip resilience", () => {
                     d1Storage: [{ dimensions: { date: "2026-12-16", databaseId: "db-1" }, max: { databaseSizeBytes: 50_000_000 } }],
                     kvOps: [{ dimensions: { namespaceId: "aaaa1111bbbb2222cccc3333dddd4444", actionType: "read" }, sum: { requests: 500 } }],
                     kvStorage: [{ dimensions: { date: "2026-12-16", namespaceId: "aaaa1111-bbbb-2222-cccc-3333dddd4444" }, max: { byteCount: 10_000_000 } }],
-                    doInvocations: [{ dimensions: { scriptName: "do-owner" }, sum: { requests: 100, rowsRead: 200, rowsWritten: 10 } }],
-                    doPeriodic: [{ dimensions: { scriptName: "do-owner" }, sum: { activeTime: 8_000_000 } }],
-                    doStorage: [{ dimensions: { date: "2026-12-16", namespaceId: "do-ns-1" }, max: { storedBytes: 2_000_000 } }],
+                    doInvocations: [{ dimensions: { scriptName: "do-owner", namespaceId: "do-ns-1" }, sum: { requests: 100 } }],
+                    doPeriodic: [
+                      {
+                        dimensions: { namespaceId: "do-ns-1" },
+                        sum: {
+                          activeTime: 8_000_000,
+                          rowsRead: 200,
+                          rowsWritten: 10,
+                          storageReadUnits: 0,
+                          storageWriteUnits: 0,
+                          storageDeletes: 0,
+                        },
+                      },
+                    ],
+                    doSqlStorage: [{ dimensions: { date: "2026-12-16", namespaceId: "do-ns-1" }, max: { storedBytes: 2_000_000 } }],
+                    doKvStorage: [],
                   },
                 ],
               },
             },
           });
+        }
+        if (q.includes("queueMessageOperationsAdaptiveGroups")) {
+          expect(q).toContain("queueId");
+          expect(q).not.toContain("queueID");
+          return jsonRes({ data: { viewer: { accounts: [{ queues: [] }] } } });
+        }
+        if (q.includes("workflowsAdaptiveGroups")) {
+          expect(q).toContain("stepCount");
+          return jsonRes({ data: { viewer: { accounts: [{ workflows: [] }] } } });
+        }
+        if (q.includes("vectorize")) {
+          expect(q).toContain("vectorizeV2QueriesAdaptiveGroups");
+          return jsonRes({ data: { viewer: { accounts: [{ vectorize: [] }] } } });
+        }
+        if (q.includes("Builds")) {
+          expect(q).toContain("workersBuildsBuildMinutesAdaptiveGroups");
+          expect(q).toContain("buildMinutes");
+          return jsonRes({ data: { viewer: { accounts: [{ builds: [{ sum: { buildMinutes: 15.5 } }] }] } } });
         }
         if (q.includes("r2OperationsAdaptiveGroups")) {
           return jsonRes({
@@ -233,9 +274,18 @@ describe("collectAccountUsage soft-skip resilience", () => {
         return jsonRes({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, 403);
       }
       if (pathname.includes("/workers/observability/usage")) {
+        const parsedUrl = new URL(url);
+        expect(parsedUrl.searchParams.get("from")).toMatch(/^\d+$/);
+        expect(parsedUrl.searchParams.get("to")).toMatch(/^\d+$/);
         return jsonRes({
           success: true,
-          result: { ingestedBytes: 2_000_000_000, services: [{ service: "api-worker", bytes: 2_000_000_000 }] },
+          result: {
+            events: 500,
+            breakdown: [
+              { bin: "2026-12-16 00:00:00", dataset: "cloudflare-workers", service: "api-worker", count: 300, eventSize: 1_200_000_000 },
+              { bin: "2026-12-16 00:00:00", dataset: "otel", service: "api-worker", count: 200, eventSize: 800_000_000 },
+            ],
+          },
         });
       }
       if (pathname.endsWith("/queues") || pathname.endsWith("/workflows") || pathname.endsWith("/vectorize/v2/indexes")) {
@@ -250,6 +300,14 @@ describe("collectAccountUsage soft-skip resilience", () => {
     expect(collected.raw.d1Names.get("db-1")).toBe("app-db");
     expect(collected.raw.kvNames.get("aaaa1111bbbb2222cccc3333dddd4444")).toBe("cache-kv");
     expect(collected.raw.kvDailyStorage.get("aaaa1111bbbb2222cccc3333dddd4444")?.[0]?.bytes).toBe(10_000_000);
+    expect(collected.raw.doOps.get("do-owner")?.requests).toBe(100);
+    expect(collected.raw.doOps.get("do-owner")?.activeTimeUs).toBe(8_000_000);
+    expect(collected.raw.doOps.get("do-owner")?.sqliteRowsRead).toBe(200);
+    expect(collected.raw.doOps.get("do-owner")?.sqliteRowsWritten).toBe(10);
+    expect(collected.raw.doSqliteDailyStorage.get("dons1")?.[0]?.bytes).toBe(2_000_000);
+    expect(collected.raw.buildsMinutes).toBeCloseTo(15.5, 4);
+    expect(collected.raw.observabilityIngestedGB).toBeCloseTo(2, 6);
+    expect(collected.raw.observabilityByService.get("api-worker")).toBe(2_000_000_000);
     expect(collected.raw.serviceStatuses.get("r2")?.status).toBe("inactive");
     expect(collected.nativeSpendPolicies.status).toBe("missing_permission");
     expect(collected.nativeSpendPolicies.recommendedCommands.durableObjects).toContain("0.95");
@@ -322,10 +380,13 @@ describe("collectAccountUsage soft-skip resilience", () => {
                     kvStorage: [],
                     doInvocations: [],
                     doPeriodic: [],
-                    doStorage: [
+                    doSqlStorage: [
                       // Two separate DO namespaces owned by SAME script, hyphenated UUIDs!
                       { dimensions: { date: "2026-12-16", namespaceId: "11111111-1111-1111-1111-111111111111" }, max: { storedBytes: 4e9 } },
                       { dimensions: { date: "2026-12-16", namespaceId: "22222222-2222-2222-2222-222222222222" }, max: { storedBytes: 4e9 } },
+                    ],
+                    doKvStorage: [
+                      { dimensions: { date: "2026-12-16", namespaceIds: ["33333333-3333-3333-3333-333333333333"] }, max: { storedBytes: 500_000 } },
                     ],
                   },
                 ],
