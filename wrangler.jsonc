@@ -26,13 +26,13 @@
   "kv_namespaces": [
     {
       "binding": "GUARD_KV",
-      "id": "REPLACE_WITH_KV_ID"
+      "id": "4ec4468ea76941f78ba216f66672d06b"
     }
   ],
   // Note: Wrangler [env.<name>] blocks do NOT inherit top-level vars.
   // Always duplicate all vars and kv_namespaces in every named environment.
   "vars": {
-    "CF_ACCOUNT_ID": "REPLACE_WITH_ACCOUNT_ID",
+    "CF_ACCOUNT_ID": "d991697d6cddbd3e8d0c36515087f35c",
     "BILLING_DAY": "1",
     "BASE_PLAN_USD": "5",
     "TOTAL_BUDGET_USD": "6",
@@ -42,8 +42,8 @@
     "R2_STANDARD_STORAGE_RATE": "0.015",
     // Regex restricting which Workers the guard may stub.
     // To cover all Workers in the account (except SELF_SCRIPT_NAME), set GUARD_SCOPE="" AND ALLOW_ALL_SCOPE="true".
-    "GUARD_SCOPE": "-(staging|dev|beta)$",
-    "ALLOW_ALL_SCOPE": "false",
+    "GUARD_SCOPE": "",
+    "ALLOW_ALL_SCOPE": "true",
     "SELF_SCRIPT_NAME": "cf-spend-guard",
     "DRY_RUN": "false"
   }
