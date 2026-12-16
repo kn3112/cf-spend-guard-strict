@@ -4,9 +4,360 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <title>Cloudflare Spend Guard</title>
+    <title>Cloudflare Spend Guard — Usage &amp; Kill-Switch Dashboard</title>
+    <link rel="stylesheet" href="/styles.css" />
+    <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <main>Cloudflare Spend Guard</main>
+    <div id="live-status" class="sr-only" role="status" aria-live="polite"></div>
+
+    <!-- Login View -->
+    <main id="login-view" class="login-shell">
+      <section class="login-card" aria-labelledby="login-heading">
+        <div class="brand-mark" aria-hidden="true">SG</div>
+        <h1 id="login-heading">Cloudflare Spend Guard</h1>
+        <p class="muted">
+          Account-wide spend monitoring &amp; 3-stage kill-switch. Sign in with your dedicated
+          <code>GUARD_API_KEY</code>.
+        </p>
+        <form id="login-form" class="stack-md">
+          <label class="field">
+            <span>Guard API Key</span>
+            <input
+              id="login-key"
+              name="key"
+              type="password"
+              required
+              autocomplete="current-password"
+              placeholder="Enter GUARD_API_KEY"
+            />
+          </label>
+          <p id="login-error" class="alert-error" role="alert" hidden></p>
+          <button type="submit" class="btn btn-primary" id="login-submit">Sign In</button>
+        </form>
+      </section>
+    </main>
+
+    <!-- Authenticated Dashboard View -->
+    <div id="dashboard-view" class="app-shell" hidden>
+      <header class="topbar">
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">SG</div>
+          <div>
+            <h1>CF Spend Guard</h1>
+            <div class="topbar-meta">
+              <span id="meta-account" class="mono muted">Account —</span>
+              <span id="meta-period" class="muted">Cycle —</span>
+              <span id="meta-countdown" class="pill pill-neutral">— days left</span>
+              <span id="meta-dryrun" class="pill pill-warn" hidden>DRY RUN</span>
+              <span id="meta-updated" class="muted">Updated —</span>
+            </div>
+          </div>
+        </div>
+        <div class="toolbar" role="toolbar" aria-label="Guard controls">
+          <button type="button" class="btn btn-secondary" id="btn-refresh">Refresh Live</button>
+          <button type="button" class="btn btn-secondary" id="btn-dry-check">Dry Check</button>
+          <button type="button" class="btn btn-secondary" id="btn-headroom">Temp Headroom</button>
+          <button type="button" class="btn btn-secondary" id="btn-restore-open">Restore…</button>
+          <button type="button" class="btn btn-danger" id="btn-kill-all-open">Kill All…</button>
+          <button type="button" class="btn btn-ghost" id="btn-logout">Logout</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <div id="banner-feedback" class="banner" role="status" hidden></div>
+
+        <!-- Budget Gauge Hero -->
+        <section class="card hero-card" aria-labelledby="budget-heading">
+          <div class="hero-header">
+            <div>
+              <h2 id="budget-heading">Cycle Spend &amp; Budget Guard</h2>
+              <p id="budget-headline" class="budget-figure tabular-nums">$5.00 + $0.0000 / $6.00</p>
+              <p id="budget-subline" class="muted">
+                Projected EOM Storage Overage: <strong id="budget-eom" class="tabular-nums">$0.0000</strong>
+                · Stubbed Workers: <strong id="budget-killed-count" class="tabular-nums">0</strong>
+              </p>
+            </div>
+            <div class="hero-stage">
+              <span id="stage-badge" class="stage-pill stage-ok">OK</span>
+            </div>
+          </div>
+
+          <div id="gauge-container" class="gauge-wrap" aria-label="Overage budget gauge"></div>
+
+          <div class="threshold-legend">
+            <span class="legend-item">
+              <span class="dot dot-warn" aria-hidden="true"></span>
+              Warn: <strong id="legend-warn" class="tabular-nums">$0.50</strong>
+            </span>
+            <span class="legend-item">
+              <span class="dot dot-soft" aria-hidden="true"></span>
+              Soft Kill: <strong id="legend-soft" class="tabular-nums">$0.80</strong>
+            </span>
+            <span class="legend-item">
+              <span class="dot dot-hard" aria-hidden="true"></span>
+              Hard Kill: <strong id="legend-hard" class="tabular-nums">$0.95</strong>
+            </span>
+            <span class="legend-item">
+              <span class="dot dot-cap" aria-hidden="true"></span>
+              Cap: <strong id="legend-cap" class="tabular-nums">$1.00</strong>
+            </span>
+          </div>
+
+          <div id="override-banner" class="override-banner" hidden>
+            <div>
+              <strong>Mid-Cycle Override Active</strong>
+              <span id="override-summary" class="muted"></span>
+            </div>
+            <div class="override-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="btn-override-edit">Edit</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-override-clear">Clear</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 12-Service Grid -->
+        <section aria-labelledby="services-heading" class="section-block">
+          <div class="section-header">
+            <h2 id="services-heading">12 Cloudflare Services (Dec 2026 Paid Rates)</h2>
+            <p class="muted">Accrued overage vs. included quota, plus projected EOM storage where applicable.</p>
+          </div>
+          <div id="services-grid" class="services-grid"></div>
+        </section>
+
+        <!-- Daily Trend Chart -->
+        <section class="card section-block" aria-labelledby="trend-heading">
+          <div class="section-header row-between">
+            <div>
+              <h2 id="trend-heading">Cycle Daily Trend</h2>
+              <p class="muted">Daily snapshots stored in <code>GUARD_KV</code>.</p>
+            </div>
+            <div class="segmented" role="group" aria-label="Chart metric selector">
+              <button type="button" class="seg-btn" data-chart-metric="totalOverageUsd" aria-pressed="true">
+                Overage $
+              </button>
+              <button type="button" class="seg-btn" data-chart-metric="d1RowsRead" aria-pressed="false">
+                D1 Rows
+              </button>
+              <button type="button" class="seg-btn" data-chart-metric="workerRequests" aria-pressed="false">
+                Worker Requests
+              </button>
+              <button type="button" class="seg-btn" data-chart-metric="workerCpuMs" aria-pressed="false">
+                CPU ms
+              </button>
+            </div>
+          </div>
+          <div id="trend-chart" class="chart-wrap"></div>
+        </section>
+
+        <!-- Resource Explorer Tabs -->
+        <section class="card section-block" aria-labelledby="explorer-heading">
+          <div class="section-header row-between">
+            <div>
+              <h2 id="explorer-heading">Resource Explorer</h2>
+              <p class="muted">Inspect Worker-to-resource bindings, live guard status, and audit history.</p>
+            </div>
+            <label class="search-field">
+              <span class="sr-only">Filter table rows</span>
+              <input id="explorer-search" type="search" placeholder="Filter by name, binding, or status…" />
+            </label>
+          </div>
+
+          <div class="tablist" role="tablist" aria-label="Resource categories">
+            <button type="button" role="tab" id="tab-workers" aria-selected="true" tabindex="0" data-tab="workers">
+              Workers
+            </button>
+            <button type="button" role="tab" id="tab-d1" aria-selected="false" tabindex="-1" data-tab="d1">
+              D1
+            </button>
+            <button type="button" role="tab" id="tab-kv" aria-selected="false" tabindex="-1" data-tab="kv">
+              KV
+            </button>
+            <button type="button" role="tab" id="tab-do" aria-selected="false" tabindex="-1" data-tab="do">
+              Durable Objects
+            </button>
+            <button type="button" role="tab" id="tab-pages" aria-selected="false" tabindex="-1" data-tab="pages">
+              Pages
+            </button>
+            <button type="button" role="tab" id="tab-other" aria-selected="false" tabindex="-1" data-tab="other">
+              Other Services
+            </button>
+            <button type="button" role="tab" id="tab-audit" aria-selected="false" tabindex="-1" data-tab="audit">
+              Audit Log
+            </button>
+          </div>
+
+          <div class="tabpanels">
+            <div id="panel-workers" role="tabpanel" aria-labelledby="tab-workers">
+              <div class="panel-inner" id="table-host-workers"></div>
+            </div>
+            <div id="panel-d1" role="tabpanel" aria-labelledby="tab-d1" hidden="until-found">
+              <div class="panel-inner" id="table-host-d1"></div>
+            </div>
+            <div id="panel-kv" role="tabpanel" aria-labelledby="tab-kv" hidden="until-found">
+              <div class="panel-inner" id="table-host-kv"></div>
+            </div>
+            <div id="panel-do" role="tabpanel" aria-labelledby="tab-do" hidden="until-found">
+              <div class="panel-inner" id="table-host-do"></div>
+            </div>
+            <div id="panel-pages" role="tabpanel" aria-labelledby="tab-pages" hidden="until-found">
+              <div class="panel-inner" id="table-host-pages"></div>
+            </div>
+            <div id="panel-other" role="tabpanel" aria-labelledby="tab-other" hidden="until-found">
+              <div class="panel-inner" id="table-host-other"></div>
+            </div>
+            <div id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden="until-found">
+              <div class="panel-inner" id="table-host-audit"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Native Spend Policies -->
+        <section class="card section-block" aria-labelledby="policies-heading">
+          <div class="section-header row-between">
+            <div>
+              <h2 id="policies-heading">Cloudflare Native Spend Policies (Defense in Depth)</h2>
+              <p class="muted">
+                Durable Objects owners cannot be stubbed safely. Pair this guard with Cloudflare Native Spend
+                Policies so Cloudflare enforces a hard backstop at the platform layer.
+              </p>
+            </div>
+            <span id="policies-status-badge" class="pill pill-neutral">—</span>
+          </div>
+          <p id="policies-detail" class="muted"></p>
+          <div id="policies-list" class="policies-list"></div>
+
+          <div class="cli-grid">
+            <div class="cli-card">
+              <div class="cli-card-head">
+                <strong>Durable Objects Backstop ($0.95)</strong>
+                <button type="button" class="btn btn-sm btn-secondary" data-copy-target="cmd-do">Copy</button>
+              </div>
+              <pre><code id="cmd-do">cf billing spend-policies create --product durable_objects --limit 0.95</code></pre>
+            </div>
+            <div class="cli-card">
+              <div class="cli-card-head">
+                <strong>Workers Backstop ($1.50)</strong>
+                <button type="button" class="btn btn-sm btn-secondary" data-copy-target="cmd-workers">Copy</button>
+              </div>
+              <pre><code id="cmd-workers">cf billing spend-policies create --product workers --limit 1.50</code></pre>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Modal: Temp Headroom (CYCLE_OVERRIDE) -->
+    <dialog id="dialog-headroom" aria-labelledby="dialog-headroom-title" closedby="any">
+      <div class="dialog-body">
+        <h1 id="dialog-headroom-title">Mid-Cycle Temporary Headroom</h1>
+        <p class="muted">
+          Raises effective warn/soft-kill/hard-kill thresholds for the current cycle only. Automatically
+          resets to $6.00 on the next billing cycle without redeploying.
+        </p>
+        <form id="form-headroom" class="stack-md">
+          <label class="field">
+            <span>Extra Overage Headroom (USD)</span>
+            <input
+              id="input-extra-usd"
+              type="number"
+              min="0"
+              max="1000"
+              step="0.05"
+              value="0"
+              autofocus
+              required
+            />
+          </label>
+          <label class="field">
+            <span>Exempt Workers (comma-separated script names)</span>
+            <input
+              id="input-exempt-scripts"
+              type="text"
+              placeholder="e.g. billing-api, auth-worker"
+            />
+          </label>
+          <label class="field">
+            <span>Audit Note</span>
+            <input
+              id="input-override-note"
+              type="text"
+              maxlength="200"
+              placeholder="Reason for temporary headroom"
+            />
+          </label>
+          <div class="dialog-actions">
+            <button type="button" class="btn btn-ghost" id="btn-headroom-cancel">Cancel</button>
+            <button type="button" class="btn btn-danger-outline" id="btn-headroom-clear">Clear Override</button>
+            <button type="submit" class="btn btn-primary">Save Override</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Modal: Restore Killed Workers -->
+    <dialog id="dialog-restore" aria-labelledby="dialog-restore-title" closedby="any">
+      <div class="dialog-body">
+        <h1 id="dialog-restore-title">Restore Stubbed Workers</h1>
+        <div id="restore-threshold-warning" class="callout-warn" hidden>
+          <p>
+            <strong>Overage is still above Soft-Kill threshold.</strong> Restoring without extra headroom
+            or a script exemption will cause the next 5-minute cron run to stub the Worker again.
+          </p>
+          <button type="button" class="btn btn-sm btn-secondary" id="btn-restore-open-headroom">
+            Grant Temp Headroom / Exempt…
+          </button>
+        </div>
+        <form id="form-restore" class="stack-md">
+          <label class="field">
+            <span>Worker to Restore</span>
+            <select id="select-restore-script" autofocus></select>
+          </label>
+          <fieldset class="radio-group">
+            <legend>Version Target</legend>
+            <label class="radio-opt">
+              <input type="radio" name="restore-target" value="previous" checked />
+              <span>
+                <strong>Original Pre-Kill Version</strong>
+                <small id="restore-previous-meta" class="muted">Saved before stubbing</small>
+              </span>
+            </label>
+            <label class="radio-opt" id="restore-redeployed-label">
+              <input type="radio" name="restore-target" value="redeployed" id="radio-restore-redeployed" />
+              <span>
+                <strong>CI-Redeployed Version</strong>
+                <small id="restore-redeployed-meta" class="muted">Available when CI pushed a fix while stubbed</small>
+              </span>
+            </label>
+          </fieldset>
+          <div class="dialog-actions">
+            <button type="button" class="btn btn-ghost" id="btn-restore-cancel">Cancel</button>
+            <button type="submit" class="btn btn-primary" id="btn-restore-submit">Restore Now</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <!-- Modal: Confirm Single Kill or Emergency Kill All -->
+    <dialog id="dialog-kill" aria-labelledby="dialog-kill-title" closedby="any">
+      <div class="dialog-body">
+        <h1 id="dialog-kill-title">Confirm Stub Action</h1>
+        <p id="dialog-kill-desc" class="muted"></p>
+        <form id="form-kill" class="stack-md">
+          <label class="field" id="kill-confirm-field" hidden>
+            <span>Type <code>KILL_ALL</code> to confirm</span>
+            <input id="input-kill-confirm" type="text" autocomplete="off" placeholder="KILL_ALL" />
+          </label>
+          <label class="field">
+            <span>Reason (audit log &amp; deployment annotation)</span>
+            <input id="input-kill-reason" type="text" maxlength="120" value="manual kill via Dashboard" />
+          </label>
+          <div class="dialog-actions">
+            <button type="button" class="btn btn-ghost" id="btn-kill-cancel" autofocus>Cancel</button>
+            <button type="submit" class="btn btn-danger" id="btn-kill-submit">Stub Worker</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
   </body>
 </html>

@@ -337,4 +337,23 @@ describe("strict routing, read-only GETs, validation, and operational endpoints"
     await waitOnExecutionContext(ctx);
     expect(alertSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("serves static Dashboard HTML and JS with strict CSP and zero inline script/style or innerHTML", async () => {
+    const testEnv = makeTestEnv();
+    const htmlRes = await runFetch(new Request("https://guard.example.com/"), testEnv);
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("Content-Security-Policy")).toContain("script-src 'self'");
+    expect(htmlRes.headers.get("Content-Security-Policy")).not.toContain("unsafe-inline");
+    const html = await htmlRes.text();
+    expect(html).toContain('<meta name="color-scheme" content="light dark"');
+    expect(html).not.toMatch(/<script(?![^>]*\bsrc=)/i);
+    expect(html).not.toMatch(/<style\b/i);
+    expect(html).not.toMatch(/\son[a-z]+\s*=/i);
+
+    const jsRes = await runFetch(new Request("https://guard.example.com/app.js"), testEnv);
+    expect(jsRes.status).toBe(200);
+    const js = await jsRes.text();
+    expect(js).not.toContain("innerHTML");
+    expect(js).not.toContain("outerHTML");
+  });
 });
