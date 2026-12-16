@@ -12,8 +12,10 @@ export const CF_FETCH_TIMEOUT_MS = 10_000;
 export const BINDING_FETCH_CONCURRENCY = 5;
 
 export const RECOMMENDED_SPEND_POLICY_COMMANDS = {
-  durableObjects: "cf billing spend-policies create --product durable_objects --limit 0.95",
-  workers: "cf billing spend-policies create --product workers --limit 1.50",
+  durableObjects:
+    "cf billing spend-policies create --name 'Durable Objects $0.95 limit' --product-id durable_objects --enabled true --threshold-cents 95 --action usage_block --notification-email <your-email>",
+  workers:
+    "cf billing spend-policies create --name 'Workers $1.50 limit' --product-id workers --enabled true --threshold-cents 150 --action usage_block --notification-email <your-email>",
 } as const;
 
 export class CloudflareApiError extends Error {
@@ -553,10 +555,18 @@ export async function listScriptsWithBindings(
 interface RawSpendPolicy {
   id?: string;
   name?: string;
+  product_id?: string;
   product?: string;
+  threshold_cents?: number;
   limit?: number;
   limit_usd?: number;
+  action?: string;
+  enabled?: boolean;
   status?: string;
+  current_state?: {
+    status?: string;
+    balance_cents?: number | null;
+  } | null;
 }
 
 export async function getNativeSpendPolicies(env: Env): Promise<NativeSpendPoliciesState> {
@@ -566,13 +576,34 @@ export async function getNativeSpendPolicies(env: Env): Promise<NativeSpendPolic
       "/billing/spend-policies",
     );
     const list = Array.isArray(raw) ? raw : Array.isArray(raw?.policies) ? raw.policies : [];
-    const policies: NativeSpendPolicy[] = list.map((p) => ({
-      id: p.id,
-      name: p.name,
-      product: p.product,
-      limitUsd: typeof p.limit === "number" ? p.limit : p.limit_usd,
-      status: p.status,
-    }));
+    const policies: NativeSpendPolicy[] = list.map((p) => {
+      const limitUsd =
+        typeof p.threshold_cents === "number"
+          ? Number((p.threshold_cents / 100).toFixed(2))
+          : typeof p.limit === "number"
+            ? p.limit
+            : p.limit_usd;
+      const balanceUsd =
+        typeof p.current_state?.balance_cents === "number"
+          ? Number((p.current_state.balance_cents / 100).toFixed(2))
+          : p.current_state?.balance_cents === null
+            ? null
+            : undefined;
+      const status =
+        p.current_state?.status ?? p.status ?? (p.enabled === false ? "disabled" : "active");
+
+      const policy: NativeSpendPolicy = {
+        id: p.id,
+        name: p.name,
+        product: p.product_id ?? p.product,
+        limitUsd,
+        status,
+      };
+      if (p.action !== undefined) policy.action = p.action;
+      if (p.enabled !== undefined) policy.enabled = p.enabled;
+      if (balanceUsd !== undefined) policy.balanceUsd = balanceUsd;
+      return policy;
+    });
     return {
       status: "available",
       policies,

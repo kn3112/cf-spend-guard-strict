@@ -266,7 +266,10 @@ export interface NativeSpendPolicy {
   name?: string;
   product?: string;
   limitUsd?: number;
+  action?: string;
+  enabled?: boolean;
   status?: string;
+  balanceUsd?: number | null;
 }
 
 export interface NativeSpendPoliciesState {

@@ -101,7 +101,7 @@
             <div id="advisor-card" class="advisor-card advisor-stay_free">
               <div class="advisor-head">
                 <div>
-                  <h3>Upgrade Readiness Advisor — Có cần lên gói Paid $5 chưa?</h3>
+                  <h3 id="advisor-heading">Upgrade Readiness Advisor — Có cần lên gói Paid $5 chưa?</h3>
                   <p id="advisor-summary" class="muted"></p>
                 </div>
                 <span id="advisor-verdict-badge" class="stage-pill stage-ok">STAY ON FREE</span>
@@ -289,7 +289,8 @@
               <h2 id="policies-heading">Cloudflare Native Spend Policies (Defense in Depth)</h2>
               <p class="muted">
                 Durable Objects owners cannot be stubbed safely. Pair this guard with Cloudflare Native Spend
-                Policies so Cloudflare enforces a hard backstop at the platform layer.
+                Policies via <strong>Cloudflare Dashboard → Manage Account → Billing → Spend Management</strong>
+                (and <strong>Billable Usage → Budget Alerts</strong> for D1/KV/Observability email alerts), or via CLI:
               </p>
             </div>
             <span id="policies-status-badge" class="pill pill-neutral">—</span>
@@ -303,14 +304,14 @@
                 <strong>Durable Objects Backstop ($0.95)</strong>
                 <button type="button" class="btn btn-sm btn-secondary" data-copy-target="cmd-do">Copy</button>
               </div>
-              <pre><code id="cmd-do">cf billing spend-policies create --product durable_objects --limit 0.95</code></pre>
+              <pre><code id="cmd-do">cf billing spend-policies create --name 'Durable Objects $0.95 limit' --product-id durable_objects --enabled true --threshold-cents 95 --action usage_block --notification-email &lt;your-email&gt;</code></pre>
             </div>
             <div class="cli-card">
               <div class="cli-card-head">
                 <strong>Workers Backstop ($1.50)</strong>
                 <button type="button" class="btn btn-sm btn-secondary" data-copy-target="cmd-workers">Copy</button>
               </div>
-              <pre><code id="cmd-workers">cf billing spend-policies create --product workers --limit 1.50</code></pre>
+              <pre><code id="cmd-workers">cf billing spend-policies create --name 'Workers $1.50 limit' --product-id workers --enabled true --threshold-cents 150 --action usage_block --notification-email &lt;your-email&gt;</code></pre>
             </div>
           </div>
         </section>

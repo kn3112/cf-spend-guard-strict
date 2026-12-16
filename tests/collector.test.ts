@@ -310,11 +310,88 @@ describe("collectAccountUsage soft-skip resilience", () => {
     expect(collected.raw.observabilityByService.get("api-worker")).toBe(2_000_000_000);
     expect(collected.raw.serviceStatuses.get("r2")?.status).toBe("inactive");
     expect(collected.nativeSpendPolicies.status).toBe("missing_permission");
-    expect(collected.nativeSpendPolicies.recommendedCommands.durableObjects).toContain("0.95");
-    expect(collected.nativeSpendPolicies.recommendedCommands.workers).toContain("1.50");
+    expect(collected.nativeSpendPolicies.recommendedCommands.durableObjects).toContain(
+      "--product-id durable_objects",
+    );
+    expect(collected.nativeSpendPolicies.recommendedCommands.durableObjects).toContain(
+      "--threshold-cents 95",
+    );
+    expect(collected.nativeSpendPolicies.recommendedCommands.durableObjects).toContain(
+      "--action usage_block",
+    );
+    expect(collected.nativeSpendPolicies.recommendedCommands.workers).toContain(
+      "--product-id workers",
+    );
+    expect(collected.nativeSpendPolicies.recommendedCommands.workers).toContain(
+      "--threshold-cents 150",
+    );
+    expect(collected.nativeSpendPolicies.recommendedCommands.workers).toContain(
+      "--action usage_block",
+    );
   });
 
-  it("returns available native spend policies when Billing: Read is present", async () => {
+  it("parses official Nov 2026 /billing/spend-policies schema (product_id, threshold_cents, action, enabled, current_state)", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      jsonRes({
+        success: true,
+        result: [
+          {
+            id: "6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d",
+            account_id: 1234567,
+            name: "Durable Objects $0.95 limit",
+            product_id: "durable_objects",
+            enabled: true,
+            threshold_cents: 95,
+            action: "usage_block",
+            notification_email: "ops@example.com",
+            version: 1,
+            current_state: {
+              status: "below_limit",
+              balance_cents: 12,
+              billing_period_start: "2026-12-16T00:00:00Z",
+              billing_period_end: "2027-01-16T00:00:00Z",
+              evaluated_at: "2026-12-16T13:00:00Z",
+              enforcement: null,
+            },
+          },
+          {
+            id: "sp-disabled",
+            account_id: 1234567,
+            name: "Workers alert",
+            product_id: "workers",
+            enabled: false,
+            threshold_cents: 150,
+            action: "notification",
+            notification_email: "",
+            version: 2,
+          },
+        ],
+      }),
+    );
+    const policies = await getNativeSpendPolicies(makeTestEnv());
+    expect(policies.status).toBe("available");
+    expect(policies.policies).toHaveLength(2);
+    expect(policies.policies[0]).toMatchObject({
+      id: "6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d",
+      name: "Durable Objects $0.95 limit",
+      product: "durable_objects",
+      limitUsd: 0.95,
+      action: "usage_block",
+      enabled: true,
+      status: "below_limit",
+      balanceUsd: 0.12,
+    });
+    expect(policies.policies[1]).toMatchObject({
+      id: "sp-disabled",
+      product: "workers",
+      limitUsd: 1.5,
+      action: "notification",
+      enabled: false,
+      status: "disabled",
+    });
+  });
+
+  it("keeps backwards compatibility for legacy spend-policy fields (product, limit, status)", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
       jsonRes({
         success: true,
@@ -325,6 +402,8 @@ describe("collectAccountUsage soft-skip resilience", () => {
     expect(policies.status).toBe("available");
     expect(policies.policies).toHaveLength(1);
     expect(policies.policies[0]?.limitUsd).toBe(0.95);
+    expect(policies.policies[0]?.product).toBe("durable_objects");
+    expect(policies.policies[0]?.status).toBe("active");
   });
 
   it("C3: does NOT poison BINDING_CACHE with empty bindings when fetchLiveBindings fails transiently", async () => {

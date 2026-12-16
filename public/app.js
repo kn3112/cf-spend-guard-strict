@@ -204,16 +204,29 @@ function renderHeaderAndBudget(snapshot) {
 
   // Sync switcher buttons & panels
   const showFree = viewMode === "free" && Boolean(snapshot.freeTier);
-  document.getElementById("btn-view-free").setAttribute("aria-pressed", String(showFree));
-  document.getElementById("btn-view-paid").setAttribute("aria-pressed", String(!showFree));
+  const btnFree = document.getElementById("btn-view-free");
+  const btnPaid = document.getElementById("btn-view-paid");
+  btnFree.textContent = activePlan === "free" ? "Free Tier Quotas (Active)" : "Free Tier Reference";
+  btnPaid.textContent = activePlan === "paid" ? "Paid $5 Guard (Active)" : "Paid $5 Simulation";
+  btnFree.setAttribute("aria-pressed", String(showFree));
+  btnPaid.setAttribute("aria-pressed", String(!showFree));
   document.getElementById("hero-free-panel").hidden = !showFree;
   document.getElementById("hero-paid-panel").hidden = showFree;
   document.getElementById("hero-heading").textContent = showFree
-    ? "Free Tier Monitor & Upgrade Advisor"
+    ? activePlan === "paid"
+      ? "Free Tier Reference (Workers Paid Active)"
+      : "Free Tier Monitor & Upgrade Advisor"
     : activePlan === "free"
       ? "Paid $5 Simulation (Workers Paid Rates)"
       : "Cycle Spend & Budget Guard";
   document.getElementById("paid-sim-banner").hidden = activePlan !== "free";
+  const advisorHeading = document.getElementById("advisor-heading");
+  if (advisorHeading) {
+    advisorHeading.textContent =
+      activePlan === "paid"
+        ? "Free Tier Comparison — Workers Paid ($5/mo) Active"
+        : "Upgrade Readiness Advisor — Có cần lên gói Paid $5 chưa?";
+  }
 
   // Render Free Tier Hero & Upgrade Readiness Advisor
   if (snapshot.freeTier) {
@@ -748,6 +761,7 @@ function renderChipList(items) {
 function renderExplorerTables(snapshot) {
   const query = state.searchQuery.trim().toLowerCase();
   const filterRow = (row) => !query || row.searchText.toLowerCase().includes(query);
+  const showFree = getEffectiveViewMode(snapshot) === "free" && Boolean(snapshot.freeTier);
 
   // 1. Workers tab
   const workersHost = document.getElementById("table-host-workers");
@@ -796,10 +810,12 @@ function renderExplorerTables(snapshot) {
       const maxCpu = Number(w.maxCpuMs || 0);
       const p99Cpu = Number(w.p99CpuMs || 0);
       const cpuPeakText = maxCpu > 0 ? `${maxCpu.toFixed(1)} / ${p99Cpu.toFixed(1)} ms` : "—";
+      const cpuDangerThreshold = showFree ? 10 : 10_000;
+      const cpuWarnThreshold = showFree ? 7 : 3_000;
       const cpuPeakCls =
-        maxCpu > 10
+        maxCpu > cpuDangerThreshold
           ? "tabular-nums text-danger"
-          : maxCpu >= 7
+          : maxCpu >= cpuWarnThreshold
             ? "tabular-nums text-warn"
             : "tabular-nums muted";
 
@@ -836,7 +852,11 @@ function renderExplorerTables(snapshot) {
         { label: "Status", sortable: true, type: "text" },
         { label: "Requests", sortable: true, type: "number" },
         { label: "Total CPU", sortable: true, type: "number" },
-        { label: "Max / P99 CPU (Free 10ms)", sortable: true, type: "number" },
+        {
+          label: showFree ? "Max / P99 CPU (Free 10ms)" : "Max / P99 CPU (Paid 30s)",
+          sortable: true,
+          type: "number",
+        },
         { label: "Bindings", sortable: false },
         { label: "Actions", sortable: false },
       ],
@@ -1052,17 +1072,25 @@ function renderNativePolicies(snapshot) {
   clearNode(list);
 
   if (np.status === "available") {
-    badge.className = "pill pill-ok";
-    badge.textContent = `Connected (${np.policies.length} active)`;
+    const enabledCount = np.policies.filter(
+      (p) => p.enabled !== false && p.status !== "disabled",
+    ).length;
+    badge.className = enabledCount > 0 ? "pill pill-ok" : "pill pill-warn";
+    badge.textContent = `Connected (${enabledCount}/${np.policies.length} active)`;
     detail.textContent =
       np.policies.length === 0
         ? "Token has Billing: Read, and no native spend policies are configured yet."
-        : "Active Cloudflare Native Spend Policies detected on this account:";
+        : "Cloudflare Native Spend Policies detected on this account:";
     for (const p of np.policies) {
+      const limitStr = typeof p.limitUsd === "number" ? `$${p.limitUsd.toFixed(2)}` : "$?";
+      const actionStr = p.action ? ` · ${p.action}` : "";
+      const balanceStr =
+        typeof p.balanceUsd === "number" ? ` · used $${p.balanceUsd.toFixed(2)}` : "";
+      const statusStr = p.status || (p.enabled === false ? "disabled" : "active");
       list.append(
         el("span", {
           className: "chip",
-          textContent: `${p.product || p.name || "policy"}: $${p.limitUsd ?? "?"} (${p.status || "active"})`,
+          textContent: `${p.product || p.name || "policy"}: ${limitStr}${actionStr}${balanceStr} (${statusStr})`,
         }),
       );
     }

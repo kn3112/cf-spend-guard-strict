@@ -182,6 +182,16 @@ describe("periodStart and getBillingPeriod", () => {
     expect(period.daysInCycle).toBe(31);
     expect(period.daysRemaining).toBe(10);
   });
+
+  it("anchors Dec 16 Paid subscription cycle cleanly across Dec -> Jan year rollover", () => {
+    const now = new Date("2026-12-16T13:45:00Z");
+    const period = getBillingPeriod(now, 16);
+    expect(period.periodKey).toBe("2026-12-16");
+    expect(period.start.toISOString()).toBe("2026-12-16T00:00:00.000Z");
+    expect(period.nextStart.toISOString()).toBe("2027-01-16T00:00:00.000Z");
+    expect(period.daysInCycle).toBe(31);
+    expect(period.daysRemaining).toBe(31);
+  });
 });
 
 describe("script validation, scope, and ID normalization", () => {

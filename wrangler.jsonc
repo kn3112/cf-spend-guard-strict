@@ -33,11 +33,11 @@
   // Always duplicate all vars and kv_namespaces in every named environment.
   "vars": {
     "CF_ACCOUNT_ID": "d991697d6cddbd3e8d0c36515087f35c",
-    "PLAN_MODE": "free",
+    "PLAN_MODE": "paid",
     "FREE_WARN_PCT": "70",
     "FREE_CRIT_PCT": "90",
     "FREE_SNAPSHOT_WRITE_INTERVAL_MINUTES": "15",
-    "BILLING_DAY": "1",
+    "BILLING_DAY": "16",
     "BASE_PLAN_USD": "5",
     "TOTAL_BUDGET_USD": "6",
     "WARN_OVERAGE_USD": "0.50",

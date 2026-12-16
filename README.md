@@ -52,11 +52,11 @@ npx wrangler kv namespace create GUARD_KV
 Update `wrangler.jsonc`:
 - Set `kv_namespaces[0].id` to the created KV namespace ID.
 - Set `vars.CF_ACCOUNT_ID` to your 32-character hexadecimal Cloudflare Account ID.
-- Set `vars.BILLING_DAY` (`1–31`, UTC; automatically clamped to actual days in Feb/short months).
+- Set `vars.BILLING_DAY` (`1–31`, UTC; automatically clamped to actual days in Feb/short months). On Cloudflare, your **first monthly paid subscription** anchors the billing renewal day for the whole account (check **Manage Account → Billing → Subscriptions**).
 - Configure `vars.GUARD_SCOPE`:
   - Default `"-(staging|dev|beta)$"` only touches matching scripts.
   - To guard **every** stubbable Worker in the account (except `SELF_SCRIPT_NAME`), set **both** `"GUARD_SCOPE": ""` **and** `"ALLOW_ALL_SCOPE": "true"`.
-- Optional: set `vars.R2_STANDARD_STORAGE_RATE` (`"0.015"` default; change to `"0.0185"` if your account uses the updated rate).
+- Optional: set `vars.R2_STANDARD_STORAGE_RATE` (`"0.015"` default; change to `"0.0185"` once your account moves to the 2027 R2 rate).
 - Start with `"DRY_RUN": "true"` for your first cycle, verify reports, then switch to `"false"`.
 
 ### 2. Create Account API Token (`CF_API_TOKEN`)
@@ -96,14 +96,27 @@ npx wrangler secret put TG_CHAT_ID      # Telegram chat or channel ID
 
 ### 4. Configure Cloudflare Native Spend Policies (Defense in Depth)
 
-Workers that define Durable Object classes cannot be replaced by an ES module stub (migrations would break). Pair this guard with Cloudflare's native platform spend policies:
+Workers that define Durable Object classes cannot be replaced by an ES module stub (migrations would break). Pair this guard with Cloudflare's native platform spend policies via **Cloudflare Dashboard → Manage Account → Billing → Spend Management** (and **Billing → Billable Usage → Budget Alerts** for account-wide email alerts covering D1/KV/Observability), or via the official `cf` CLI:
 
 ```bash
-# Hard backstop for Durable Objects at $0.95 overage
-cf billing spend-policies create --product durable_objects --limit 0.95
+# Hard backstop for Durable Objects at $0.95 overage (95 cents)
+cf billing spend-policies create \
+  --name 'Durable Objects $0.95 limit' \
+  --product-id durable_objects \
+  --enabled true \
+  --threshold-cents 95 \
+  --action usage_block \
+  --notification-email <your-email>
 
-# Secondary platform backstop for Workers at $1.50 overage
-cf billing spend-policies create --product workers --limit 1.50
+# Secondary platform backstop for Workers at $1.50 overage (150 cents)
+# Set above the guard's $0.95 hard-kill so cf-spend-guard stays reachable first.
+cf billing spend-policies create \
+  --name 'Workers $1.50 limit' \
+  --product-id workers \
+  --enabled true \
+  --threshold-cents 150 \
+  --action usage_block \
+  --notification-email <your-email>
 ```
 
 ## Mid-Cycle Recovery
